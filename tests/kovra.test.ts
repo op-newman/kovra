@@ -991,3 +991,86 @@ test("KovraSuperBrain persists visible error message when background wakeup turn
     rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("manual auto-handoff falls back to healthy original driver when backup hits 429, and Windows repoMemory matches case-insensitively", async () => {
+  const repoDir = createTempGitRepo();
+  const dataDir = join(repoDir, ".kovra");
+
+  try {
+    let codexCalls = 0;
+    const codexMock = new MockDriver({
+      id: "codex",
+      strengths: ["implement", "fix"],
+      handler: async function* (input) {
+        codexCalls += 1;
+        if (codexCalls === 1) {
+          yield { type: "completed", summary: "Initial pass before manual handoff." };
+          return;
+        }
+        // Fallback pass after claude-code hit 429 must include repoMemory!
+        assert.match(input.prompt, /avoid-flaky-shim/);
+        writeFileSync(join(input.worktreePath, "math.mjs"), "export function add(a, b) { return a + b; }\n", "utf8");
+        yield { type: "completed", summary: "Finished on fallback codex." };
+      },
+    });
+
+    const claudeLimited = new MockDriver({
+      id: "claude-code",
+      strengths: ["implement", "fix"],
+      handler: async function* () {
+        yield { type: "quota_error", rawMessage: "HTTP 429 rate_limit" };
+      },
+    });
+
+    const runtime = createKovraRuntime({
+      repoPath: repoDir,
+      dataDir,
+      drivers: [codexMock, claudeLimited],
+      configOverrides: { autoVerify: false },
+    });
+
+    try {
+      // Save memory with opposite drive-letter case on Windows
+      const altCaseRepo =
+        process.platform === "win32" && /^[a-zA-Z]:/.test(repoDir)
+          ? (repoDir[0] === repoDir[0].toLowerCase()
+              ? repoDir[0].toUpperCase()
+              : repoDir[0].toLowerCase()) + repoDir.slice(1)
+          : repoDir;
+
+      runtime.ledger.upsertMemory({
+        id: "mem_case_test",
+        repoPath: altCaseRepo,
+        scope: "repo",
+        key: "avoid-flaky-shim",
+        content: "Use direct Node file writes on Windows",
+        tags: [],
+        authorDriver: "human",
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      const task = await runtime.orchestrator.createTask({
+        repoPath: repoDir,
+        goal: "Fix add()",
+      });
+      await runtime.orchestrator.runTask(task.id, { driverId: "codex" });
+
+      // Auto handoff (toDriver omitted): tries claude-code first -> 429 -> falls back to healthy codex!
+      const { task: resumed } = await runtime.orchestrator.handoffTask(task.id, {
+        nextStepInstruction: "Finish fixing add()",
+        resumeImmediately: true,
+      });
+
+      assert.equal(resumed.status, "READY_FOR_HUMAN");
+      assert.deepEqual(
+        resumed.runs.map((r) => `${r.driverId}:${r.status}`),
+        ["codex:COMPLETED", "claude-code:FAILED_QUOTA", "codex:COMPLETED"],
+      );
+    } finally {
+      runtime.close();
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});

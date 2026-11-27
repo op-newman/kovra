@@ -509,6 +509,10 @@ export class KovraDaemonServer {
         sendJson(res, 400, { error: message });
         return;
       }
+      if (/^No available agent drivers\b/i.test(message)) {
+        sendJson(res, 503, { error: message });
+        return;
+      }
       sendJson(res, 500, { error: message });
     }
   }

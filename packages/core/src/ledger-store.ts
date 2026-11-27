@@ -595,14 +595,21 @@ export class LedgerStore {
   }
 
   listMemory(repoPath: string, limit = 20): MemoryEntry[] {
-    const rows = this.db
-      .prepare(`
+    const query =
+      process.platform === "win32"
+        ? `
+        SELECT * FROM memory
+        WHERE LOWER(repo_path) = LOWER(?) OR scope = 'global'
+        ORDER BY updated_at DESC
+        LIMIT ?
+      `
+        : `
         SELECT * FROM memory
         WHERE repo_path = ? OR scope = 'global'
         ORDER BY updated_at DESC
         LIMIT ?
-      `)
-      .all(repoPath, limit) as unknown as MemoryRow[];
+      `;
+    const rows = this.db.prepare(query).all(repoPath, limit) as unknown as MemoryRow[];
     return rows.map((row) => ({
       id: row.id,
       repoPath: row.repo_path,

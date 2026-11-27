@@ -44,6 +44,8 @@ export interface RunTaskOptions {
   handoffPack?: HandoffPack;
   roleInstruction?: string;
   excludeDrivers?: string[];
+  /** Softly prefer excluding these drivers on the first attempt, but allow falling back to them if backups fail. */
+  preferExcludeFirstAttempt?: string[];
   skipAutoVerify?: boolean;
 }
 
@@ -170,12 +172,30 @@ export class KovraOrchestrator {
     while (true) {
       task = this.requireTask(taskId);
 
-      const driver = await this.router.selectDriver({
-        role,
-        policy: task.routingPolicy,
-        explicitDriverId,
-        excludeDrivers: [...excludedDrivers],
-      });
+      let driver: AgentDriver;
+      const softExcluded = failoverCount === 0 ? (options.preferExcludeFirstAttempt ?? []) : [];
+      if (!explicitDriverId && softExcluded.length > 0) {
+        try {
+          driver = await this.router.selectDriver({
+            role,
+            policy: task.routingPolicy,
+            excludeDrivers: [...excludedDrivers, ...softExcluded],
+          });
+        } catch {
+          driver = await this.router.selectDriver({
+            role,
+            policy: task.routingPolicy,
+            excludeDrivers: [...excludedDrivers],
+          });
+        }
+      } else {
+        driver = await this.router.selectDriver({
+          role,
+          policy: task.routingPolicy,
+          explicitDriverId,
+          excludeDrivers: [...excludedDrivers],
+        });
+      }
       explicitDriverId = undefined;
 
       if (currentHandoff && !currentHandoff.toDriver) {
@@ -420,7 +440,7 @@ export class KovraOrchestrator {
         driverId: options.toDriver,
         role: options.role ?? "implement",
         handoffPack: pack,
-        excludeDrivers: options.toDriver ? [] : [fromDriver],
+        preferExcludeFirstAttempt: options.toDriver ? [] : [fromDriver],
       });
       return { pack, task: updated };
     }
