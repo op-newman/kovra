@@ -4,6 +4,9 @@ const state = {
   drivers: [],
   tasks: [],
   activeWorkers: [],
+  liveTickerByTask: {},
+  traceTaskId: null,
+  traceEvents: [],
 };
 
 const els = {
@@ -31,6 +34,12 @@ const els = {
   inspectModal: document.getElementById("inspectModal"),
   inspectTitle: document.getElementById("inspectTitle"),
   inspectBody: document.getElementById("inspectBody"),
+  traceModal: document.getElementById("traceModal"),
+  traceTitle: document.getElementById("traceTitle"),
+  traceSubtitle: document.getElementById("traceSubtitle"),
+  traceBody: document.getElementById("traceBody"),
+  traceFilter: document.getElementById("traceFilter"),
+  traceAutoScroll: document.getElementById("traceAutoScroll"),
   autonomyModal: document.getElementById("autonomyModal"),
   triggerList: document.getElementById("triggerList"),
   trgName: document.getElementById("trgName"),
@@ -206,12 +215,19 @@ function renderTasks() {
           </div>`
         : "";
 
+      const tickerText = state.liveTickerByTask[t.id];
+      const tickerHtml =
+        isActive
+          ? `<div class="live-ticker" id="ticker-${esc(t.id)}">${esc(tickerText || `⚡ [${t.activeDriverId || "worker"}] 执行中，点击「实时过程」查看详情...`)}</div>`
+          : "";
+
       return `<div class="task-item">
         <div class="task-head">
           <span class="task-id">${esc(t.id)}</span>
           <span class="pill ${pillClass}">${esc(t.status)}</span>
         </div>
         <div class="task-goal">${esc(t.goal)}</div>
+        ${tickerHtml}
         <div class="task-meta">
           <span>branch: ${esc(t.branchName)}</span>
           <span>runs: ${esc(runChain)}</span>
@@ -221,6 +237,7 @@ function renderTasks() {
         ${escHtml}
         <div class="task-actions">
           ${isActive ? `<button class="btn btn-xs btn-danger" onclick="window.cancelTask('${esc(t.id)}')">■ 停止任务</button>` : ""}
+          <button class="btn btn-xs" onclick="window.openTrace('${esc(t.id)}')">📺 实时过程</button>
           ${t.status === "READY_FOR_HUMAN" && t.branchName && t.branchName.startsWith("kovra/") ? `<button class="btn btn-xs btn-success" onclick="window.mergeTask('${esc(t.id)}')">✓ 合并到主分支</button>` : ""}
           <button class="btn btn-xs" onclick="window.inspectTask('${esc(t.id)}')">查看详情 / Diff</button>
           <button class="btn btn-xs" onclick="window.triggerHandoff('${esc(t.id)}')">手动接力</button>
@@ -329,6 +346,126 @@ window.mergeTask = async (taskId) => {
     alert(`合并被安全闸门拦截：${err.message}`);
   }
 };
+
+function formatTraceSummary(driverId, eventType, payload) {
+  const p = payload || {};
+  const tag = driverId || "sys";
+  if (eventType === "tool_call") {
+    const cmd = p.args && typeof p.args === "object" && p.args.command ? p.args.command : JSON.stringify(p.args || "");
+    return `🔧 [${tag}] ${p.tool || "tool"}: ${String(cmd).slice(0, 140)}`;
+  }
+  if (eventType === "tool_result") {
+    return `${p.ok ? "✓" : "✕"} [${tag}] ${p.tool || "tool"}: ${String(p.outputSnippet || "").slice(0, 120)}`;
+  }
+  if (eventType === "message") {
+    return `💬 [${tag}] ${String(p.text || "").slice(0, 140)}`;
+  }
+  if (eventType === "thinking") {
+    return `🧠 [${tag}] ${String(p.text || "").slice(0, 120)}`;
+  }
+  if (eventType === "quota_error") {
+    return `🚨 [${tag}] 429/Quota: ${String(p.rawMessage || "").slice(0, 120)}`;
+  }
+  if (eventType === "error") {
+    return `✕ [${tag}] Error: ${String(p.message || "").slice(0, 120)}`;
+  }
+  if (eventType === "verification") {
+    return `${p.ok ? "✅" : "❌"} [verify] ${p.command || ""} (exit ${p.exitCode})`;
+  }
+  return `[${tag}] ${eventType}`;
+}
+
+function renderTraceRow(evt) {
+  const type = evt.eventType;
+  const p = evt.payload || {};
+  const filter = els.traceFilter.value;
+  if (filter === "tools" && type !== "tool_call" && type !== "tool_result") return "";
+  if (filter === "messages" && type !== "message" && type !== "thinking" && type !== "completed") return "";
+  if (filter === "alerts" && type !== "error" && type !== "quota_error" && type !== "verification" && type !== "task.cancelled") return "";
+
+  let cls = "t-sys";
+  let title = `${evt.driverId || "sys"} · ${type}`;
+  let body = "";
+
+  if (type === "tool_call") {
+    cls = "t-tool";
+    const argText = p.args && typeof p.args === "object" && p.args.command
+      ? p.args.command
+      : JSON.stringify(p.args ?? {}, null, 2);
+    title = `🔧 [${evt.driverId || "agent"}] CALL ${p.tool || "tool"}`;
+    body = String(argText).slice(0, 1200);
+  } else if (type === "tool_result") {
+    cls = p.ok ? "t-ok" : "t-err";
+    title = `${p.ok ? "✓" : "✕"} [${evt.driverId || "agent"}] RESULT ${p.tool || "tool"}`;
+    body = String(p.outputSnippet || "(empty output)").slice(0, 1200);
+  } else if (type === "thinking") {
+    cls = "t-think";
+    title = `🧠 [${evt.driverId || "agent"}] THINKING`;
+    body = String(p.text || "").slice(0, 1200);
+  } else if (type === "message") {
+    cls = "t-msg";
+    title = `💬 [${evt.driverId || "agent"}] MESSAGE`;
+    body = String(p.text || "").slice(0, 2400);
+  } else if (type === "completed") {
+    cls = "t-ok";
+    title = `🏁 [${evt.driverId || "agent"}] COMPLETED`;
+    body = String(p.summary || "").slice(0, 2400);
+  } else if (type === "quota_error") {
+    cls = "t-err";
+    title = `🚨 [${evt.driverId || "agent"}] QUOTA / 429`;
+    body = String(p.rawMessage || "");
+  } else if (type === "error") {
+    cls = "t-err";
+    title = `✕ [${evt.driverId || "agent"}] ERROR`;
+    body = String(p.message || "");
+  } else if (type === "usage") {
+    cls = "t-sys";
+    title = `📊 [${evt.driverId || "agent"}] USAGE`;
+    body = `inputTokens=${p.inputTokens ?? 0}, outputTokens=${p.outputTokens ?? 0}, costUsd=${p.costUsd ?? 0}`;
+  } else if (type === "verification") {
+    cls = p.ok ? "t-ok" : "t-err";
+    title = `${p.ok ? "✅" : "❌"} VERIFICATION (exit ${p.exitCode}, ${p.durationMs ?? 0}ms)`;
+    body = `$ ${p.command}\n${String(p.stdout || "").slice(0, 1000)}\n${String(p.stderr || "").slice(0, 600)}`.trim();
+  } else {
+    body = JSON.stringify(p).slice(0, 800);
+  }
+
+  return `<div class="trace-row ${cls}">
+    <div class="trace-head"><span>${esc(title)}</span><span>${fmtTime(evt.createdAt || Date.now())}</span></div>
+    <div>${esc(body)}</div>
+  </div>`;
+}
+
+function renderTraceModalBody() {
+  if (!state.traceTaskId) return;
+  const html = state.traceEvents.map(renderTraceRow).filter(Boolean).join("");
+  els.traceBody.innerHTML = html || `<div class="muted">暂无匹配的实时执行事件...</div>`;
+  if (els.traceAutoScroll.checked) {
+    els.traceBody.scrollTop = els.traceBody.scrollHeight;
+  }
+}
+
+window.openTrace = async (taskId) => {
+  state.traceTaskId = taskId;
+  state.traceEvents = [];
+  els.traceTitle.textContent = `实时执行轨迹 — ${taskId}`;
+  els.traceSubtitle.textContent = "加载历史事件并订阅实时流...";
+  els.traceBody.innerHTML = `<div class="muted">加载中...</div>`;
+  els.traceModal.classList.remove("hidden");
+  try {
+    const [{ task }, { events }] = await Promise.all([
+      api(`/tasks/${encodeURIComponent(taskId)}`),
+      api(`/tasks/${encodeURIComponent(taskId)}/events?limit=250`),
+    ]);
+    els.traceSubtitle.textContent = `状态: ${task.status} | 分支: ${task.branchName} | 当前驱动: ${task.activeDriverId || "空闲"} | 目标: ${task.goal.slice(0, 80)}`;
+    state.traceEvents = events || [];
+    renderTraceModalBody();
+  } catch (err) {
+    els.traceBody.innerHTML = `<div class="pill pill-err">${esc(err.message)}</div>`;
+  }
+};
+
+els.traceFilter.addEventListener("change", () => renderTraceModalBody());
 
 window.inspectTask = async (taskId) => {
   els.inspectTitle.textContent = `任务详情 & Live Diff — ${taskId}`;
@@ -571,6 +708,9 @@ document.querySelectorAll("[data-close-modal]").forEach((btn) => {
   btn.addEventListener("click", () => {
     const id = btn.getAttribute("data-close-modal");
     document.getElementById(id)?.classList.add("hidden");
+    if (id === "traceModal") {
+      state.traceTaskId = null;
+    }
   });
 });
 
@@ -615,6 +755,39 @@ function connectSse() {
       void refreshAll();
     });
   }
+
+  // Subscribe to granular run.event WITHOUT triggering full refreshAll() — updates card ticker & Live Trace modal in real time!
+  es.addEventListener("run.event", (e) => {
+    try {
+      const evt = JSON.parse(e.data);
+      const taskId = evt.taskId;
+      const inner = evt.data || {};
+      const innerType = inner.type || "event";
+      if (!taskId) return;
+
+      const summary = formatTraceSummary(evt.driverId, innerType, inner);
+      state.liveTickerByTask[taskId] = summary;
+      const tickerEl = document.getElementById(`ticker-${taskId}`);
+      if (tickerEl) {
+        tickerEl.textContent = summary;
+      }
+
+      if (state.traceTaskId === taskId) {
+        state.traceEvents.push({
+          taskId,
+          runId: evt.runId,
+          driverId: evt.driverId,
+          eventType: innerType,
+          payload: inner,
+          createdAt: evt.timestamp || Date.now(),
+        });
+        if (state.traceEvents.length > 400) state.traceEvents.shift();
+        renderTraceModalBody();
+      }
+    } catch {
+      // ignore malformed SSE chunk
+    }
+  });
 }
 
 void refreshAll();

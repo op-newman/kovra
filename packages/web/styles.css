@@ -222,6 +222,27 @@ body { display: flex; flex-direction: column; overflow: hidden; }
 .diff-del { color: #fca5a5; }
 .diff-hdr { color: #93c5fd; }
 
+.live-ticker {
+  font-family: var(--mono); font-size: 11px; color: #67e8f9;
+  background: rgba(34, 211, 238, 0.08); border: 1px solid rgba(34, 211, 238, 0.22);
+  border-radius: 6px; padding: 5px 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
+.trace-body {
+  background: #06090f; font-family: var(--mono); font-size: 12px; gap: 6px; flex: 1;
+}
+.trace-row {
+  border-left: 3px solid #334155; padding: 5px 9px; border-radius: 0 6px 6px 0;
+  background: rgba(15, 23, 42, 0.7); white-space: pre-wrap; word-break: break-word; line-height: 1.45;
+}
+.trace-row.t-tool { border-left-color: #22d3ee; }
+.trace-row.t-ok { border-left-color: #10b981; }
+.trace-row.t-err { border-left-color: #ef4444; background: rgba(127, 29, 29, 0.18); }
+.trace-row.t-msg { border-left-color: #818cf8; }
+.trace-row.t-think { border-left-color: #475569; color: #94a3b8; font-style: italic; }
+.trace-row.t-sys { border-left-color: #f59e0b; }
+.trace-head { font-size: 11px; color: var(--muted); margin-bottom: 3px; display: flex; justify-content: space-between; }
+
 @media (max-width: 920px) {
   body { overflow: auto; }
   .workspace { grid-template-columns: 1fr; }

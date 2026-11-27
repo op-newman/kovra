@@ -134,6 +134,31 @@
     </div>
   </div>
 
+  <!-- Live Worker Execution Trace Modal -->
+  <div class="modal-backdrop hidden" id="traceModal">
+    <div class="modal modal-wide" style="max-width:960px;height:82vh">
+      <div class="modal-header">
+        <div>
+          <h3 id="traceTitle">实时执行轨迹 (Live Trace)</h3>
+          <div class="muted" id="traceSubtitle">订阅实时 SSE 流...</div>
+        </div>
+        <div style="display:flex;align-items:center;gap:6px">
+          <select id="traceFilter" style="background:#0a0f18;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:3px 8px;font-size:11px">
+            <option value="all">全部事件</option>
+            <option value="tools">仅工具与命令</option>
+            <option value="messages">仅消息与思考</option>
+            <option value="alerts">仅报错与验证</option>
+          </select>
+          <label style="font-size:11px;color:var(--muted);display:flex;align-items:center;gap:4px">
+            <input type="checkbox" id="traceAutoScroll" checked /> 自动滚屏
+          </label>
+          <button class="btn btn-xs btn-ghost" data-close-modal="traceModal">关闭</button>
+        </div>
+      </div>
+      <div class="modal-body trace-body" id="traceBody">Loading...</div>
+    </div>
+  </div>
+
   <!-- Autonomy: Triggers, GitHub Webhook & Notification Channels Modal -->
   <div class="modal-backdrop hidden" id="autonomyModal">
     <div class="modal modal-wide">
