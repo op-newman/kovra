@@ -271,7 +271,7 @@ export interface WorkspaceAdapter {
     lastVerification?: VerificationResult,
   ): Promise<WorkspaceSnapshot>;
   runVerification(worktreePath: string, command: string, timeoutMs?: number): Promise<VerificationResult>;
-  removeWorktree(repoPath: string, worktreePath: string): Promise<void>;
+  removeWorktree(repoPath: string, worktreePath: string, branchName?: string): Promise<void>;
 }
 
 export interface StoredEvent {

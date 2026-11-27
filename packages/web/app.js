@@ -212,6 +212,7 @@ function renderTasks() {
           <button class="btn btn-xs" onclick="window.triggerHandoff('${esc(t.id)}')">手动接力</button>
           <button class="btn btn-xs" onclick="window.triggerConsult('${esc(t.id)}')">跨模型咨询</button>
           ${t.verifyCommand ? `<button class="btn btn-xs" onclick="window.triggerVerify('${esc(t.id)}')">运行验证</button>` : ""}
+          ${!isActive && t.branchName && t.branchName.startsWith("kovra/") ? `<button class="btn btn-xs btn-ghost" onclick="window.cleanupWorktree('${esc(t.id)}')">清理 Worktree</button>` : ""}
         </div>
       </div>`;
     })
@@ -287,6 +288,17 @@ window.triggerVerify = async (taskId) => {
   await refreshAll();
 };
 
+window.cleanupWorktree = async (taskId) => {
+  if (!confirm(`确定删除任务 ${taskId} 的临时 Git Worktree 和分支吗？（账本历史会保留）`)) return;
+  try {
+    await api(`/tasks/${encodeURIComponent(taskId)}/cleanup`, { method: "POST", body: "{}" });
+    appendEventLog(`[worktree.cleaned] task=${taskId}`);
+    await refreshAll();
+  } catch (err) {
+    alert(`清理失败：${err.message}`);
+  }
+};
+
 window.inspectTask = async (taskId) => {
   els.inspectTitle.textContent = `任务详情 & Live Diff — ${taskId}`;
   els.inspectBody.innerHTML = `<div class="muted">加载中...</div>`;
@@ -309,6 +321,7 @@ window.inspectTask = async (taskId) => {
     els.inspectBody.innerHTML = `
       <div><strong>目标：</strong>${esc(task.goal)}</div>
       <div class="muted">Worktree: ${esc(task.worktreePath)} | Branch: ${esc(task.branchName)} | Commit: ${esc(snapshot.gitCommit)}</div>
+      <div class="muted">修改文件: ${esc((snapshot.changedFiles || []).join(", ") || "无")} | 新建文件: ${esc((snapshot.untrackedFiles || []).join(", ") || "无")}</div>
       <div><strong>关键决策 (${task.decisions.length})：</strong>${task.decisions.map((d) => `<div class="muted">- [${esc(d.authorDriver)}] ${esc(d.summary)}</div>`).join("") || '<span class="muted">无</span>'}</div>
       <div><strong>踩坑黑名单 (${task.deadEnds.length})：</strong>${task.deadEnds.map((d) => `<div class="muted">- [${esc(d.driver)}] ${esc(d.approach)}: ${esc(d.reason)}</div>`).join("") || '<span class="muted">无</span>'}</div>
       <div><strong>跨模型咨询 (${task.consultations.length})：</strong>${task.consultations.map((c) => `<div class="muted">- [${esc(c.driverId)}] ${esc(c.question)} => ${esc(c.answer.slice(0, 260))}</div>`).join("") || '<span class="muted">无</span>'}</div>

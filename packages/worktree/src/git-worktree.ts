@@ -1,5 +1,5 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type {
@@ -140,7 +140,37 @@ export class GitWorktreeManager implements WorkspaceAdapter {
       }
     }
 
-    const rawDiff = diffRes.stdout;
+    const untrackedDiffs: string[] = [];
+    const untrackedStatLines: string[] = [];
+    for (const relPath of untrackedFiles) {
+      if (relPath.startsWith(".kovra/") || relPath.startsWith(".kovra\\")) continue;
+      const fullPath = join(absPath, relPath);
+      try {
+        const st = statSync(fullPath);
+        if (!st.isFile() || st.size > 64 * 1024) {
+          untrackedStatLines.push(` ${relPath} | (new file, ${st.size} bytes)`);
+          continue;
+        }
+        const buf = readFileSync(fullPath);
+        // Skip binary files containing NUL bytes
+        if (buf.includes(0)) {
+          untrackedStatLines.push(` ${relPath} | (new binary file, ${buf.length} bytes)`);
+          continue;
+        }
+        const text = buf.toString("utf8");
+        const lines = text.split(/\r?\n/);
+        untrackedStatLines.push(` ${relPath} | ${lines.length} ${"+".repeat(Math.min(lines.length, 20))} (new file)`);
+        const body = lines.map((l) => `+${l}`).join("\n");
+        untrackedDiffs.push(
+          `diff --git a/${relPath} b/${relPath}\nnew file mode 100644\n--- /dev/null\n+++ b/${relPath}\n@@ -0,0 +1,${lines.length} @@\n${body}`,
+        );
+      } catch {
+        // ignore unreadable untracked path
+      }
+    }
+
+    const combinedStat = [statRes.stdout.trim(), ...untrackedStatLines].filter(Boolean).join("\n");
+    const rawDiff = [diffRes.stdout.trim(), ...untrackedDiffs].filter(Boolean).join("\n\n");
     const diffExcerpt =
       rawDiff.length > this.maxDiffChars
         ? `${rawDiff.slice(0, this.maxDiffChars)}\n... (truncated ${rawDiff.length - this.maxDiffChars} chars)`
@@ -153,7 +183,7 @@ export class GitWorktreeManager implements WorkspaceAdapter {
       isGitRepo: true,
       changedFiles,
       untrackedFiles,
-      diffStat: statRes.stdout.trim(),
+      diffStat: combinedStat,
       diffExcerpt,
       lastVerification,
     };
@@ -233,10 +263,15 @@ export class GitWorktreeManager implements WorkspaceAdapter {
     });
   }
 
-  async removeWorktree(repoPath: string, worktreePath: string): Promise<void> {
+  async removeWorktree(repoPath: string, worktreePath: string, branchName?: string): Promise<void> {
     const absRepo = resolve(repoPath);
     const absWt = resolve(worktreePath);
-    if (absRepo === absWt) return;
-    await runGit(absRepo, ["worktree", "remove", "--force", absWt]);
+    if (absRepo !== absWt) {
+      await runGit(absRepo, ["worktree", "remove", "--force", absWt]);
+      await runGit(absRepo, ["worktree", "prune"]);
+    }
+    if (branchName && branchName.startsWith("kovra/")) {
+      await runGit(absRepo, ["branch", "-D", branchName]);
+    }
   }
 }

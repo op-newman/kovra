@@ -4,6 +4,18 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+function quoteCmdToken(token: string): string {
+  if (token.length === 0) return '""';
+  if (!/[\s"&|<>^()]/.test(token)) return token;
+  return `"${token.replaceAll('"', '\\"')}"`;
+}
+
+function buildCmdCommandLine(binaryPath: string, args: string[]): string {
+  const parts = [quoteCmdToken(binaryPath), ...args.map(quoteCmdToken)];
+  // cmd.exe /d /s /c strips the outermost pair of quotes when the string starts and ends with ".
+  return `"${parts.join(" ")}"`;
+}
+
 export async function resolveBinary(name: string, explicitPath?: string): Promise<string | undefined> {
   if (explicitPath) {
     return existsSync(explicitPath) ? explicitPath : undefined;
@@ -25,7 +37,6 @@ export async function resolveBinary(name: string, explicitPath?: string): Promis
     if (candidates.length === 0) return undefined;
 
     if (isWin) {
-      // Prefer native .exe, then .cmd/.bat, avoiding .ps1 PowerShell execution policy issues.
       const exe = candidates.find((c) => c.toLowerCase().endsWith(".exe"));
       if (exe) return exe;
       const cmd = candidates.find((c) => /\.(cmd|bat)$/i.test(c));
@@ -45,9 +56,32 @@ export async function probeBinaryVersion(
   try {
     const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
     const { stdout, stderr } = isWinCmd
-      ? await execFileAsync("cmd.exe", ["/d", "/s", "/c", binaryPath, ...versionArgs], {
-          windowsHide: true,
-          timeout: 8000,
+      ? await new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+          const child = spawn("cmd.exe", ["/d", "/s", "/c", buildCmdCommandLine(binaryPath, versionArgs)], {
+            windowsHide: true,
+            windowsVerbatimArguments: true,
+            stdio: ["ignore", "pipe", "pipe"],
+          });
+          let out = "";
+          let err = "";
+          const timer = setTimeout(() => {
+            terminateProcess(child);
+            reject(new Error("version probe timeout"));
+          }, 8000);
+          child.stdout?.on("data", (d: Buffer) => {
+            out += d.toString("utf8");
+          });
+          child.stderr?.on("data", (d: Buffer) => {
+            err += d.toString("utf8");
+          });
+          child.on("error", (e) => {
+            clearTimeout(timer);
+            reject(e);
+          });
+          child.on("close", () => {
+            clearTimeout(timer);
+            resolve({ stdout: out, stderr: err });
+          });
         })
       : await execFileAsync(binaryPath, versionArgs, {
           windowsHide: true,
@@ -70,10 +104,11 @@ export function spawnCrossPlatform(
 ): ChildProcess {
   const isWinCmd = process.platform === "win32" && /\.(cmd|bat)$/i.test(binaryPath);
   if (isWinCmd) {
-    return spawn("cmd.exe", ["/d", "/s", "/c", binaryPath, ...args], {
+    return spawn("cmd.exe", ["/d", "/s", "/c", buildCmdCommandLine(binaryPath, args)], {
       cwd: options.cwd,
       env: options.env ?? process.env,
       windowsHide: true,
+      windowsVerbatimArguments: true,
       stdio: ["pipe", "pipe", "pipe"],
     });
   }
@@ -86,7 +121,36 @@ export function spawnCrossPlatform(
 }
 
 export function terminateProcess(child: ChildProcess): void {
-  if (child.killed || child.exitCode !== null) return;
+  if (child.exitCode !== null) return;
+
+  if (process.platform === "win32" && child.pid) {
+    // Tree-kill on Windows so cmd.exe wrapper AND all grandchild executables (e.g. codex.exe) terminate cleanly.
+    const fallbackKill = (): void => {
+      if (child.exitCode === null) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    };
+    try {
+      const killer = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
+        windowsHide: true,
+        stdio: "ignore",
+      });
+      killer.on("error", fallbackKill);
+      killer.on("close", (code) => {
+        if (code !== 0) fallbackKill();
+      });
+      killer.unref();
+    } catch {
+      fallbackKill();
+    }
+    return;
+  }
+
+  if (child.killed) return;
   try {
     child.kill("SIGTERM");
   } catch {

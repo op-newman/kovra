@@ -290,6 +290,23 @@ export class KovraDaemonServer {
         return;
       }
 
+      const cleanupMatch = /^\/tasks\/([^/]+)\/cleanup$/.exec(path);
+      if (method === "POST" && cleanupMatch) {
+        const taskId = decodeURIComponent(cleanupMatch[1]);
+        const task = this.runtime.ledger.getTask(taskId);
+        if (!task) {
+          sendJson(res, 404, { error: `Task not found: ${taskId}` });
+          return;
+        }
+        if (task.status === "RUNNING" || task.status === "VERIFYING" || task.status === "HANDING_OFF") {
+          sendJson(res, 409, { error: `Cannot clean up active task ${taskId}; stop it first.` });
+          return;
+        }
+        await this.runtime.workspace.removeWorktree(task.repoPath, task.worktreePath, task.branchName);
+        sendJson(res, 200, { ok: true, taskId, removedWorktree: task.worktreePath, removedBranch: task.branchName });
+        return;
+      }
+
       const taskMatch = /^\/tasks\/([^/]+)$/.exec(path);
       if (method === "GET" && taskMatch) {
         const task = this.runtime.ledger.getTask(decodeURIComponent(taskMatch[1]));
@@ -479,11 +496,25 @@ export class KovraDaemonServer {
 
       sendJson(res, 404, { error: `Route not found: ${method} ${path}` });
     } catch (err) {
+      if (err instanceof HttpBadRequestError) {
+        sendJson(res, 400, { error: err.message });
+        return;
+      }
       const message = err instanceof Error ? err.message : String(err);
+      if (/^Task not found\b/i.test(message) || /^No open escalation found\b/i.test(message)) {
+        sendJson(res, 404, { error: message });
+        return;
+      }
+      if (/^Unknown driver\b/i.test(message) || /^No verification command\b/i.test(message)) {
+        sendJson(res, 400, { error: message });
+        return;
+      }
       sendJson(res, 500, { error: message });
     }
   }
 }
+
+class HttpBadRequestError extends Error {}
 
 function serveStaticFile(res: ServerResponse, filePath: string, contentType: string): void {
   if (!existsSync(filePath)) {
@@ -508,5 +539,14 @@ async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknow
   }
   const raw = Buffer.concat(chunks).toString("utf8").trim();
   if (!raw) return {};
-  return JSON.parse(raw) as Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new HttpBadRequestError("Request body must be a JSON object");
+    }
+    return parsed as Record<string, unknown>;
+  } catch (err) {
+    if (err instanceof HttpBadRequestError) throw err;
+    throw new HttpBadRequestError(`Invalid JSON body: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }

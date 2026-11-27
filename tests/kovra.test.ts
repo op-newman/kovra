@@ -817,3 +817,70 @@ test("reconcileStaleRuns recovers orphaned RUNNING tasks automatically on daemon
     rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("captureSnapshot includes synthetic diff for untracked files, HTTP returns 400/404 properly, and /cleanup removes worktree", async () => {
+  const repoDir = createTempGitRepo();
+  const dataDir = join(repoDir, ".kovra");
+
+  try {
+    const newFileDriver = new MockDriver({
+      id: "codex",
+      handler: async function* (input) {
+        writeFileSync(join(input.worktreePath, "new-feature.txt"), "hello kovra\nline 2\n", "utf8");
+        yield { type: "completed", summary: "Created new-feature.txt." };
+      },
+    });
+
+    const runtime = createKovraRuntime({
+      repoPath: repoDir,
+      dataDir,
+      drivers: [newFileDriver],
+    });
+    const server = new KovraDaemonServer(runtime, { host: "127.0.0.1", port: 0 });
+    const { url } = await server.start();
+
+    try {
+      // HTTP 400 on malformed JSON
+      const badJson = await fetch(`${url}/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{broken",
+      });
+      assert.equal(badJson.status, 400);
+
+      // HTTP 404 on unknown task
+      const badCancel = await fetch(`${url}/tasks/task_missing/cancel`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(badCancel.status, 404);
+
+      const task = await runtime.orchestrator.createTask({
+        repoPath: repoDir,
+        goal: "Create new-feature.txt",
+      });
+      await runtime.orchestrator.runTask(task.id, { driverId: "codex" });
+
+      // Untracked file must appear in synthetic diffExcerpt
+      const diffRes = await fetch(`${url}/tasks/${task.id}/diff`);
+      assert.equal(diffRes.status, 200);
+      const diffJson = (await diffRes.json()) as {
+        snapshot: { untrackedFiles: string[]; diffExcerpt: string; diffStat: string };
+      };
+      assert.ok(diffJson.snapshot.untrackedFiles.includes("new-feature.txt"));
+      assert.match(diffJson.snapshot.diffExcerpt, /new file mode 100644/);
+      assert.match(diffJson.snapshot.diffExcerpt, /\+hello kovra/);
+      assert.match(diffJson.snapshot.diffStat, /new-feature\.txt/);
+
+      // Cleanup worktree endpoint removes isolated worktree cleanly
+      const cleanRes = await fetch(`${url}/tasks/${task.id}/cleanup`, { method: "POST", body: "{}" });
+      assert.equal(cleanRes.status, 200);
+    } finally {
+      await server.stop();
+      runtime.close();
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
