@@ -14,6 +14,8 @@
   - `claude-code`（`claude -p --output-format stream-json`）
   - `dsh`（DeepSeek Harness ACP JSON-RPC / Headless）
   - 通用 `AcpAgentDriver`（支持任意标准 ACP 智能体）
+- **一键安全合并闭环（Merge Gate）**：在 Web 指挥台审完 Live Diff 后一键「✓ 合并到主分支」（内置脏主分支保护、验证闸门校验、合并冲突自动 `--abort` 回滚与合并后清理 Worktree）。
+- **Super-Agent 主动事件驱动与触达**：内置持久化触发器（L0 零消耗 `command_watch` 命令监控 + 定时巡检）、GitHub Webhook（含 HMAC-SHA256 验签与 L0 降噪过滤），以及飞书 / Telegram / 通用 Webhook 主动通知推送。
 - **零外部运行时依赖**：基于 Node.js 24 原生 TypeScript 执行与内置 `node:sqlite`，开箱即用。
 
 ## 快速开始

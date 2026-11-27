@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type {
+  MergeResult,
   VerificationResult,
   WorkspaceAdapter,
   WorkspaceSnapshot,
@@ -261,6 +262,135 @@ export class GitWorktreeManager implements WorkspaceAdapter {
         });
       });
     });
+  }
+
+  async mergeWorktree(options: {
+    repoPath: string;
+    worktreePath: string;
+    branchName: string;
+    commitMessage: string;
+    cleanupAfterMerge?: boolean;
+  }): Promise<MergeResult> {
+    const absRepo = resolve(options.repoPath);
+    const absWt = resolve(options.worktreePath);
+
+    const branchRes = await runGit(absRepo, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    const targetBranch = branchRes.ok ? branchRes.stdout.trim() : "main";
+
+    if (absRepo === absWt || !options.branchName.startsWith("kovra/")) {
+      return {
+        ok: false,
+        sourceBranch: options.branchName,
+        targetBranch,
+        cleanedUp: false,
+        error: "Task is not running in an isolated kovra/ Git worktree.",
+      };
+    }
+
+    if (!existsSync(absWt)) {
+      return {
+        ok: false,
+        sourceBranch: options.branchName,
+        targetBranch,
+        cleanedUp: false,
+        error: `Worktree directory no longer exists: ${absWt}`,
+      };
+    }
+
+    // Safety guard: never merge into a dirty main working tree.
+    const mainStatus = await runGit(absRepo, ["status", "--porcelain"]);
+    const dirtyMainLines = mainStatus.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.endsWith(".kovra") && !l.includes(".kovra/"));
+    if (dirtyMainLines.length > 0) {
+      return {
+        ok: false,
+        sourceBranch: options.branchName,
+        targetBranch,
+        cleanedUp: false,
+        error: `Main repository (${targetBranch}) has uncommitted changes (${dirtyMainLines.length} files). Commit or stash them before merging.`,
+      };
+    }
+
+    // Commit any staged/unstaged/untracked changes inside the isolated worktree onto its branch.
+    const wtStatus = await runGit(absWt, ["status", "--porcelain"]);
+    if (wtStatus.stdout.trim().length > 0) {
+      const addRes = await runGit(absWt, ["add", "-A"]);
+      if (!addRes.ok) {
+        return {
+          ok: false,
+          sourceBranch: options.branchName,
+          targetBranch,
+          cleanedUp: false,
+          error: `Failed to stage worktree changes: ${addRes.stderr}`,
+        };
+      }
+      const commitRes = await runGit(absWt, [
+        "-c",
+        "user.name=Kovra",
+        "-c",
+        "user.email=kovra@local",
+        "commit",
+        "-m",
+        options.commitMessage,
+      ]);
+      if (!commitRes.ok && !/nothing to commit/i.test(`${commitRes.stdout}\n${commitRes.stderr}`)) {
+        return {
+          ok: false,
+          sourceBranch: options.branchName,
+          targetBranch,
+          cleanedUp: false,
+          error: `Failed to commit worktree branch: ${commitRes.stderr || commitRes.stdout}`,
+        };
+      }
+    }
+
+    // Perform clean no-ff merge onto main branch.
+    const mergeRes = await runGit(absRepo, [
+      "-c",
+      "user.name=Kovra",
+      "-c",
+      "user.email=kovra@local",
+      "merge",
+      "--no-ff",
+      options.branchName,
+      "-m",
+      `Merge ${options.branchName}: ${options.commitMessage}`,
+    ]);
+
+    if (!mergeRes.ok) {
+      await runGit(absRepo, ["merge", "--abort"]);
+      const combined = `${mergeRes.stdout}\n${mergeRes.stderr}`.trim();
+      const isConflict = /CONFLICT|Automatic merge failed/i.test(combined);
+      return {
+        ok: false,
+        sourceBranch: options.branchName,
+        targetBranch,
+        cleanedUp: false,
+        conflict: isConflict,
+        error: isConflict
+          ? `Merge conflict detected (aborted cleanly, main untouched): ${combined.slice(0, 600)}`
+          : `Git merge failed: ${combined.slice(0, 600)}`,
+      };
+    }
+
+    const headAfter = await runGit(absRepo, ["rev-parse", "--short", "HEAD"]);
+    const mergedCommit = headAfter.ok ? headAfter.stdout.trim() : undefined;
+
+    let cleanedUp = false;
+    if (options.cleanupAfterMerge !== false) {
+      await this.removeWorktree(absRepo, absWt, options.branchName);
+      cleanedUp = true;
+    }
+
+    return {
+      ok: true,
+      mergedCommit,
+      sourceBranch: options.branchName,
+      targetBranch,
+      cleanedUp,
+    };
   }
 
   async removeWorktree(repoPath: string, worktreePath: string, branchName?: string): Promise<void> {

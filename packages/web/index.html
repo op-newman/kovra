@@ -17,6 +17,7 @@
     </div>
     <div class="topbar-actions">
       <span class="pill" id="sseStatus">SSE 连接中</span>
+      <button class="btn btn-ghost" id="btnAutonomy">⚡ 事件与通知</button>
       <button class="btn btn-ghost" id="btnBrainSettings">
         <span class="dot-brain" id="brainDot"></span>
         <span id="brainModelLabel">Brain 未配置</span>
@@ -130,6 +131,83 @@
         <button class="btn btn-xs btn-ghost" data-close-modal="inspectModal">关闭</button>
       </div>
       <div class="modal-body" id="inspectBody">Loading...</div>
+    </div>
+  </div>
+
+  <!-- Autonomy: Triggers, GitHub Webhook & Notification Channels Modal -->
+  <div class="modal-backdrop hidden" id="autonomyModal">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <h3>⚡ Super-Agent 事件驱动与主动触达</h3>
+        <button class="btn btn-xs btn-ghost" data-close-modal="autonomyModal">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="subcard" style="padding:10px 12px">
+          <div class="subcard-header">
+            <h3>1. 后台巡检触发器 (L0 零消耗监控 / 定时巡检)</h3>
+          </div>
+          <div id="triggerList" class="muted" style="margin-bottom:10px">加载中...</div>
+          <div class="field-row" style="flex-wrap:wrap">
+            <input id="trgName" placeholder="名称（如：测试回归监控）" style="flex:1;min-width:140px;background:#0a0f18;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px" />
+            <select id="trgKind" style="background:#0a0f18;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px">
+              <option value="command_watch">L0 命令监控（失败才唤醒大脑）</option>
+              <option value="interval_prompt">定时大脑巡检</option>
+            </select>
+            <input id="trgInterval" type="number" value="300" min="10" style="width:90px;background:#0a0f18;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px" title="周期（秒）" />
+          </div>
+          <div class="field-row" style="margin-top:8px">
+            <input id="trgPayload" placeholder="command_watch 填命令（如 npm test）；定时巡检填给大脑的提示词" style="flex:1;background:#0a0f18;color:var(--text);border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:12px" />
+            <button class="btn btn-primary btn-xs" id="btnAddTrigger">新增触发器</button>
+          </div>
+        </div>
+
+        <div class="subcard" style="padding:10px 12px">
+          <div class="subcard-header">
+            <h3>2. 外部事件入口 (GitHub / CI Webhook)</h3>
+          </div>
+          <div class="muted">
+            将 GitHub 仓库 Webhook 指向 <code>POST http://&lt;your-host&gt;:4318/events/github</code>（自动按 L0 过滤仅对 CI 失败、新 Issue、PR 评论唤醒大脑）。
+          </div>
+        </div>
+
+        <div class="subcard" style="padding:10px 12px">
+          <div class="subcard-header">
+            <h3>3. 主动触达通道（飞书 / Telegram / Webhook）</h3>
+            <label style="font-size:12px;display:flex;align-items:center;gap:6px">
+              <input type="checkbox" id="notifEnabled" /> 启用主动推送
+            </label>
+          </div>
+          <label class="field">
+            <span>飞书群机器人 Webhook URL</span>
+            <input id="notifFeishu" type="text" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+          </label>
+          <div class="field-row">
+            <label class="field" style="flex:1">
+              <span>Telegram Bot Token（留空保留原值）</span>
+              <input id="notifTgToken" type="password" placeholder="123456:ABC..." />
+            </label>
+            <label class="field" style="flex:1">
+              <span>Telegram Chat ID</span>
+              <input id="notifTgChat" type="text" placeholder="-100123456789" />
+            </label>
+          </div>
+          <div class="field-row">
+            <label class="field" style="flex:1">
+              <span>通用 JSON Webhook URL</span>
+              <input id="notifGeneric" type="text" placeholder="https://your-hook.example.com/kovra" />
+            </label>
+            <label class="field" style="flex:1">
+              <span>GitHub Webhook Secret（可选验签）</span>
+              <input id="notifGhSecret" type="password" placeholder="whsec_..." />
+            </label>
+          </div>
+          <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:8px">
+            <button class="btn btn-xs" id="btnTestNotif">测试推送</button>
+            <button class="btn btn-xs btn-primary" id="btnSaveNotif">保存通知配置</button>
+          </div>
+          <div class="muted" id="notifHint"></div>
+        </div>
+      </div>
     </div>
   </div>
 

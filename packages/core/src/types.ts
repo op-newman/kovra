@@ -259,6 +259,16 @@ export interface AgentDriver {
   interrupt?(runId: string): Promise<void>;
 }
 
+export interface MergeResult {
+  ok: boolean;
+  mergedCommit?: string;
+  sourceBranch: string;
+  targetBranch: string;
+  cleanedUp: boolean;
+  conflict?: boolean;
+  error?: string;
+}
+
 export interface WorkspaceAdapter {
   prepareWorktree(repoPath: string, taskId: string, baseBranch?: string): Promise<{
     worktreePath: string;
@@ -271,6 +281,13 @@ export interface WorkspaceAdapter {
     lastVerification?: VerificationResult,
   ): Promise<WorkspaceSnapshot>;
   runVerification(worktreePath: string, command: string, timeoutMs?: number): Promise<VerificationResult>;
+  mergeWorktree(options: {
+    repoPath: string;
+    worktreePath: string;
+    branchName: string;
+    commitMessage: string;
+    cleanupAfterMerge?: boolean;
+  }): Promise<MergeResult>;
   removeWorktree(repoPath: string, worktreePath: string, branchName?: string): Promise<void>;
 }
 
@@ -290,6 +307,7 @@ export interface KovraSystemEvent {
     | "task.status_changed"
     | "task.cancelled"
     | "task.recovered"
+    | "task.merged"
     | "run.started"
     | "run.event"
     | "run.finished"
@@ -304,6 +322,8 @@ export interface KovraSystemEvent {
     | "brain.message"
     | "brain.tool_call"
     | "brain.error"
+    | "trigger.fired"
+    | "notification.sent"
     | "driver.cooldown"
     | "verification.completed"
     | "watchdog.alert";
@@ -384,6 +404,31 @@ export interface WatchdogConfig {
   defaultCooldownSec: number;
 }
 
+export interface NotificationConfig {
+  enabled: boolean;
+  feishuWebhookUrl?: string;
+  telegramBotToken?: string;
+  telegramChatId?: string;
+  genericWebhookUrl?: string;
+  githubWebhookSecret?: string;
+}
+
+export type TriggerKind = "command_watch" | "interval_prompt";
+
+export interface TriggerRecord {
+  id: string;
+  name: string;
+  kind: TriggerKind;
+  enabled: boolean;
+  intervalSec: number;
+  command?: string;
+  prompt?: string;
+  lastRunAt?: number;
+  lastStatus?: "OK" | "FAILED" | "FIRED";
+  lastOutput?: string;
+  createdAt: number;
+}
+
 export interface KovraConfig {
   dataDir: string;
   defaultRoutingPolicy: RoutingPolicy;
@@ -391,4 +436,5 @@ export interface KovraConfig {
   permissionMode: PermissionMode;
   autoVerify: boolean;
   brain: BrainConfig;
+  notifications?: NotificationConfig;
 }

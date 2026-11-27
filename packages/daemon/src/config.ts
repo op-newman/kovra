@@ -12,9 +12,12 @@ import {
   type BrainChatCompleter,
   type BrainConfig,
   type KovraConfig,
+  type NotificationConfig,
 } from "../../core/src/index.ts";
 import { createDefaultDrivers } from "../../drivers/src/index.ts";
 import { GitWorktreeManager } from "../../worktree/src/index.ts";
+import { SuperAgentEventEngine } from "./event-engine.ts";
+import { NotificationDispatcher } from "./notifier.ts";
 
 export interface CreateRuntimeOptions {
   repoPath?: string;
@@ -56,6 +59,14 @@ export function createDefaultConfig(dataDir: string): KovraConfig {
       autoCompactThreshold: 40,
       eventBatchWindowMs: 1000,
     },
+    notifications: {
+      enabled: false,
+      feishuWebhookUrl: process.env.KOVRA_FEISHU_WEBHOOK_URL,
+      telegramBotToken: process.env.KOVRA_TELEGRAM_BOT_TOKEN,
+      telegramChatId: process.env.KOVRA_TELEGRAM_CHAT_ID,
+      genericWebhookUrl: process.env.KOVRA_GENERIC_WEBHOOK_URL,
+      githubWebhookSecret: process.env.KOVRA_GITHUB_WEBHOOK_SECRET,
+    },
   };
 }
 
@@ -86,6 +97,11 @@ export function loadOrDefaultConfig(repoPath: string, customDataDir?: string): K
         baseUrl: process.env.KOVRA_BRAIN_BASE_URL ?? raw.brain?.baseUrl ?? defaults.brain.baseUrl,
         apiKey: process.env.KOVRA_BRAIN_API_KEY ?? raw.brain?.apiKey ?? defaults.brain.apiKey,
         model: process.env.KOVRA_BRAIN_MODEL ?? raw.brain?.model ?? defaults.brain.model,
+      },
+      notifications: {
+        ...defaults.notifications,
+        ...raw.notifications,
+        enabled: raw.notifications?.enabled ?? defaults.notifications?.enabled ?? false,
       },
     };
   } catch {
@@ -139,7 +155,10 @@ export interface KovraRuntime {
   orchestrator: KovraOrchestrator;
   superRouter: SuperAgentRouter;
   brain: KovraSuperBrain;
+  notifier: NotificationDispatcher;
+  eventEngine: SuperAgentEventEngine;
   updateBrainConfig: (patch: Partial<BrainConfig>) => void;
+  updateNotificationConfig: (patch: Partial<NotificationConfig>) => void;
   close: () => void;
 }
 
@@ -190,10 +209,28 @@ export function createKovraRuntime(options: CreateRuntimeOptions = {}): KovraRun
     config: config.brain,
     completer: options.brainCompleter,
   });
+  const notifier = new NotificationDispatcher(bus, config.notifications);
+  const eventEngine = new SuperAgentEventEngine({
+    ledger,
+    workspace,
+    brain,
+    bus,
+    repoPath,
+  });
 
   const updateBrainConfig = (patch: Partial<BrainConfig>): void => {
     config.brain = { ...config.brain, ...patch };
     brain.updateConfig(config.brain);
+    saveKovraConfig(config);
+  };
+
+  const updateNotificationConfig = (patch: Partial<NotificationConfig>): void => {
+    config.notifications = {
+      enabled: config.notifications?.enabled ?? false,
+      ...config.notifications,
+      ...patch,
+    };
+    notifier.updateConfig(config.notifications);
     saveKovraConfig(config);
   };
 
@@ -207,7 +244,14 @@ export function createKovraRuntime(options: CreateRuntimeOptions = {}): KovraRun
     orchestrator,
     superRouter,
     brain,
+    notifier,
+    eventEngine,
     updateBrainConfig,
-    close: () => ledger.close(),
+    updateNotificationConfig,
+    close: () => {
+      eventEngine.stop();
+      notifier.stop();
+      ledger.close();
+    },
   };
 }

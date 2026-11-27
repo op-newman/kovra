@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createHmac } from "node:crypto";
+import { existsSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -1071,6 +1073,208 @@ test("manual auto-handoff falls back to healthy original driver when backup hits
       runtime.close();
     }
   } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("mergeWorktree enforces dirty-main safety guard, merges verified worktree to main, marks DONE, and cleans up", async () => {
+  const repoDir = createTempGitRepo();
+  const dataDir = join(repoDir, ".kovra");
+
+  try {
+    const devDriver = new MockDriver({
+      id: "codex",
+      handler: async function* (input) {
+        writeFileSync(join(input.worktreePath, "math.mjs"), "export function add(a, b) { return a + b; }\n", "utf8");
+        writeFileSync(join(input.worktreePath, "feature.txt"), "shipped from worktree\n", "utf8");
+        yield { type: "completed", summary: "Fixed math.mjs and added feature.txt." };
+      },
+    });
+
+    const runtime = createKovraRuntime({
+      repoPath: repoDir,
+      dataDir,
+      drivers: [devDriver],
+    });
+    const server = new KovraDaemonServer(runtime, { host: "127.0.0.1", port: 0 });
+    const { url } = await server.start();
+
+    try {
+      const task = await runtime.orchestrator.createTask({
+        repoPath: repoDir,
+        goal: "Ship math fix + feature.txt",
+        verifyCommand: "node check.mjs",
+      });
+      await runtime.orchestrator.runTask(task.id, { driverId: "codex" });
+
+      // Dirty main safety guard: must refuse merge with HTTP 409!
+      const dirtyFile = join(repoDir, "dirty-main.tmp");
+      writeFileSync(dirtyFile, "uncommitted edit on main", "utf8");
+      const blockedRes = await fetch(`${url}/tasks/${task.id}/merge`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(blockedRes.status, 409);
+      unlinkSync(dirtyFile);
+
+      // Clean main: merge must succeed, mark DONE, land changes on main, and clean up worktree!
+      const mergeRes = await fetch(`${url}/tasks/${task.id}/merge`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ commitMessage: "feat: fix add and ship feature.txt" }),
+      });
+      assert.equal(mergeRes.status, 200);
+      const mergeJson = (await mergeRes.json()) as {
+        ok: boolean;
+        result: { mergedCommit?: string; cleanedUp: boolean };
+        task: { status: string };
+      };
+      assert.equal(mergeJson.ok, true);
+      assert.equal(mergeJson.result.cleanedUp, true);
+      assert.ok(mergeJson.result.mergedCommit);
+      assert.equal(mergeJson.task.status, "DONE");
+
+      // Verify main branch now has the merged code & worktree is removed
+      assert.match(readFileSync(join(repoDir, "math.mjs"), "utf8"), /return a \+ b;/);
+      assert.equal(readFileSync(join(repoDir, "feature.txt"), "utf8").trim(), "shipped from worktree");
+      assert.equal(existsSync(task.worktreePath), false);
+    } finally {
+      await server.stop();
+      runtime.close();
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("SuperAgentEventEngine filters GitHub webhooks with HMAC, runs L0 command_watch triggers, and dispatches notifications", async () => {
+  const repoDir = createTempGitRepo();
+  const dataDir = join(repoDir, ".kovra");
+  const receivedNotifications: Array<{ title: string; level: string }> = [];
+
+  // Local mock webhook receiver to verify real outbound HTTP notification dispatch
+  const hookServer = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const json = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { title: string; level: string };
+    receivedNotifications.push(json);
+    res.writeHead(200);
+    res.end("ok");
+  });
+  await new Promise<void>((resolve) => hookServer.listen(0, "127.0.0.1", () => resolve()));
+  const hookAddr = hookServer.address() as { port: number };
+  const hookUrl = `http://127.0.0.1:${hookAddr.port}/hook`;
+
+  try {
+    let brainWakeups = 0;
+    const runtime = createKovraRuntime({
+      repoPath: repoDir,
+      dataDir,
+      drivers: [],
+      configOverrides: {
+        brain: {
+          enabled: true,
+          baseUrl: "http://mock/v1",
+          apiKey: "mock",
+          model: "gpt-6.1-sol",
+          eventBatchWindowMs: 40,
+        },
+        notifications: {
+          enabled: true,
+          genericWebhookUrl: hookUrl,
+          githubWebhookSecret: "top-secret-key",
+        },
+      },
+      brainCompleter: async () => {
+        brainWakeups += 1;
+        return {
+          finishReason: "stop",
+          model: "gpt-6.1-sol",
+          message: { role: "assistant", content: "Acknowledged background event." },
+        };
+      },
+    });
+    const server = new KovraDaemonServer(runtime, { host: "127.0.0.1", port: 0 });
+    const { url } = await server.start();
+
+    try {
+      // 1. GitHub Webhook invalid signature -> HTTP 401
+      const badSigRes = await fetch(`${url}/events/github`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-GitHub-Event": "workflow_run",
+          "X-Hub-Signature-256": "sha256=deadbeef",
+        },
+        body: JSON.stringify({ workflow_run: { conclusion: "failure" } }),
+      });
+      assert.equal(badSigRes.status, 401);
+
+      // 2. GitHub Webhook passing CI -> ignored at L0 (0 Brain wakeups!)
+      const passBody = JSON.stringify({
+        repository: { full_name: "tf/kovra" },
+        workflow_run: { name: "CI", conclusion: "success", head_branch: "main" },
+      });
+      const passSig = `sha256=${createHmac("sha256", "top-secret-key").update(passBody).digest("hex")}`;
+      const passRes = await fetch(`${url}/events/github`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-GitHub-Event": "workflow_run",
+          "X-Hub-Signature-256": passSig,
+        },
+        body: passBody,
+      });
+      assert.equal(passRes.status, 200);
+      assert.equal(((await passRes.json()) as { actionTaken: string }).actionTaken, "ignored");
+
+      // 3. GitHub Webhook failing CI -> queued for Brain + pushes notification!
+      const failBody = JSON.stringify({
+        repository: { full_name: "tf/kovra" },
+        workflow_run: { name: "CI Build", conclusion: "failure", head_branch: "main", html_url: "https://github.com/tf/kovra/actions/runs/1" },
+      });
+      const failSig = `sha256=${createHmac("sha256", "top-secret-key").update(failBody).digest("hex")}`;
+      const failRes = await fetch(`${url}/events/github`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-GitHub-Event": "workflow_run",
+          "X-Hub-Signature-256": failSig,
+        },
+        body: failBody,
+      });
+      assert.equal(failRes.status, 202);
+
+      // 4. L0 command_watch passing -> wokeBrain=false; failing -> wokeBrain=true
+      const trgPassRes = await fetch(`${url}/triggers`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "healthy-check", kind: "command_watch", intervalSec: 600, command: "node -e \"process.exit(0)\"" }),
+      });
+      const { trigger: trgPass } = (await trgPassRes.json()) as { trigger: { id: string } };
+      const runPass = (await (await fetch(`${url}/triggers/${trgPass.id}/run`, { method: "POST", body: "{}" })).json()) as { wokeBrain: boolean };
+      assert.equal(runPass.wokeBrain, false);
+
+      const trgFailRes = await fetch(`${url}/triggers`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "broken-check", kind: "command_watch", intervalSec: 600, command: "node -e \"console.error('boom'); process.exit(1)\"" }),
+      });
+      const { trigger: trgFail } = (await trgFailRes.json()) as { trigger: { id: string } };
+      const runFail = (await (await fetch(`${url}/triggers/${trgFail.id}/run`, { method: "POST", body: "{}" })).json()) as { wokeBrain: boolean };
+      assert.equal(runFail.wokeBrain, true);
+
+      // Wait briefly for batched Brain wakeup & outbound notification webhooks
+      await new Promise((r) => setTimeout(r, 400));
+      assert.ok(brainWakeups >= 1, "Expected Super Brain to wake up from CI/trigger failure");
+      assert.ok(receivedNotifications.length >= 2, `Expected outbound alert notifications, got ${receivedNotifications.length}`);
+    } finally {
+      await server.stop();
+      runtime.close();
+    }
+  } finally {
+    await new Promise<void>((resolve) => hookServer.close(() => resolve()));
     rmSync(repoDir, { recursive: true, force: true });
   }
 });

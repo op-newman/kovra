@@ -92,6 +92,8 @@ body { display: flex; flex-direction: column; overflow: hidden; }
 .btn-primary:hover { background: #4f46e5; border-color: #4f46e5; }
 .btn-danger { background: rgba(239, 68, 68, 0.18); border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; font-weight: 600; }
 .btn-danger:hover { background: rgba(239, 68, 68, 0.32); border-color: #ef4444; color: #fff; }
+.btn-success { background: rgba(16, 185, 129, 0.18); border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; font-weight: 600; }
+.btn-success:hover { background: rgba(16, 185, 129, 0.32); border-color: #10b981; color: #fff; }
 .btn-ghost { background: transparent; }
 .btn-xs { padding: 3px 8px; font-size: 11px; border-radius: 6px; }
 

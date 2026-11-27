@@ -31,6 +31,19 @@ const els = {
   inspectModal: document.getElementById("inspectModal"),
   inspectTitle: document.getElementById("inspectTitle"),
   inspectBody: document.getElementById("inspectBody"),
+  autonomyModal: document.getElementById("autonomyModal"),
+  triggerList: document.getElementById("triggerList"),
+  trgName: document.getElementById("trgName"),
+  trgKind: document.getElementById("trgKind"),
+  trgInterval: document.getElementById("trgInterval"),
+  trgPayload: document.getElementById("trgPayload"),
+  notifEnabled: document.getElementById("notifEnabled"),
+  notifFeishu: document.getElementById("notifFeishu"),
+  notifTgToken: document.getElementById("notifTgToken"),
+  notifTgChat: document.getElementById("notifTgChat"),
+  notifGeneric: document.getElementById("notifGeneric"),
+  notifGhSecret: document.getElementById("notifGhSecret"),
+  notifHint: document.getElementById("notifHint"),
 };
 
 function esc(str) {
@@ -208,6 +221,7 @@ function renderTasks() {
         ${escHtml}
         <div class="task-actions">
           ${isActive ? `<button class="btn btn-xs btn-danger" onclick="window.cancelTask('${esc(t.id)}')">■ 停止任务</button>` : ""}
+          ${t.status === "READY_FOR_HUMAN" && t.branchName && t.branchName.startsWith("kovra/") ? `<button class="btn btn-xs btn-success" onclick="window.mergeTask('${esc(t.id)}')">✓ 合并到主分支</button>` : ""}
           <button class="btn btn-xs" onclick="window.inspectTask('${esc(t.id)}')">查看详情 / Diff</button>
           <button class="btn btn-xs" onclick="window.triggerHandoff('${esc(t.id)}')">手动接力</button>
           <button class="btn btn-xs" onclick="window.triggerConsult('${esc(t.id)}')">跨模型咨询</button>
@@ -299,6 +313,23 @@ window.cleanupWorktree = async (taskId) => {
   }
 };
 
+window.mergeTask = async (taskId) => {
+  const msg = prompt(`确认将任务 ${taskId} 合并到主分支并清理 Worktree？\n可选自定义 Commit 信息（留空自动生成）：`, "");
+  if (msg === null) return;
+  try {
+    const res = await api(`/tasks/${encodeURIComponent(taskId)}/merge`, {
+      method: "POST",
+      body: JSON.stringify({ commitMessage: msg.trim() || undefined, cleanupAfterMerge: true }),
+    });
+    appendEventLog(`[task.merged] ${taskId} -> ${res.result.targetBranch} (${res.result.mergedCommit})`);
+    alert(`合并成功！\n${res.result.sourceBranch} → ${res.result.targetBranch}\nCommit: ${res.result.mergedCommit}`);
+    els.inspectModal.classList.add("hidden");
+    await refreshAll();
+  } catch (err) {
+    alert(`合并被安全闸门拦截：${err.message}`);
+  }
+};
+
 window.inspectTask = async (taskId) => {
   els.inspectTitle.textContent = `任务详情 & Live Diff — ${taskId}`;
   els.inspectBody.innerHTML = `<div class="muted">加载中...</div>`;
@@ -318,8 +349,12 @@ window.inspectTask = async (taskId) => {
       })
       .join("\n");
 
+    const canMerge = task.status === "READY_FOR_HUMAN" && task.branchName && task.branchName.startsWith("kovra/");
     els.inspectBody.innerHTML = `
-      <div><strong>目标：</strong>${esc(task.goal)}</div>
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:10px">
+        <div><strong>目标：</strong>${esc(task.goal)}</div>
+        ${canMerge ? `<button class="btn btn-xs btn-success" onclick="window.mergeTask('${esc(task.id)}')">✓ 验收通过并合并到主分支</button>` : ""}
+      </div>
       <div class="muted">Worktree: ${esc(task.worktreePath)} | Branch: ${esc(task.branchName)} | Commit: ${esc(snapshot.gitCommit)}</div>
       <div class="muted">修改文件: ${esc((snapshot.changedFiles || []).join(", ") || "无")} | 新建文件: ${esc((snapshot.untrackedFiles || []).join(", ") || "无")}</div>
       <div><strong>关键决策 (${task.decisions.length})：</strong>${task.decisions.map((d) => `<div class="muted">- [${esc(d.authorDriver)}] ${esc(d.summary)}</div>`).join("") || '<span class="muted">无</span>'}</div>
@@ -392,6 +427,112 @@ document.getElementById("btnBrainSettings").addEventListener("click", () => {
   els.settingsModal.classList.remove("hidden");
 });
 
+async function refreshAutonomyPanel() {
+  const [{ triggers }, { config }] = await Promise.all([
+    api("/triggers"),
+    api("/notifications/config"),
+  ]);
+  els.notifEnabled.checked = Boolean(config.enabled);
+  els.notifFeishu.value = config.feishuWebhookUrl || "";
+  els.notifTgToken.value = "";
+  els.notifTgChat.value = config.telegramChatId || "";
+  els.notifGeneric.value = config.genericWebhookUrl || "";
+  els.notifGhSecret.value = "";
+  els.notifHint.textContent = [
+    config.feishuConfigured ? "飞书:已配置" : "飞书:未配置",
+    config.telegramConfigured ? "Telegram:已配置" : "Telegram:未配置",
+    config.genericWebhookConfigured ? "Webhook:已配置" : "Webhook:未配置",
+    config.githubSecretConfigured ? "GitHub验签:已开启" : "GitHub验签:未设",
+  ].join(" · ");
+
+  if (!triggers || triggers.length === 0) {
+    els.triggerList.innerHTML = `<div class="muted">尚未添加后台巡检触发器。</div>`;
+  } else {
+    els.triggerList.innerHTML = triggers
+      .map(
+        (t) => `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 0;border-bottom:1px solid var(--border)">
+          <div>
+            <strong>${esc(t.name)}</strong> <span class="pill ${t.enabled ? "pill-ok" : "pill-warn"}">${esc(t.kind)} / ${t.intervalSec}s</span>
+            <div class="muted">${esc(t.command || t.prompt || "")} ${t.lastStatus ? `| 上次: ${t.lastStatus}` : ""}</div>
+          </div>
+          <div style="display:flex;gap:5px">
+            <button class="btn btn-xs" onclick="window.runTriggerNow('${esc(t.id)}')">立即触发</button>
+            <button class="btn btn-xs" onclick="window.toggleTrigger('${esc(t.id)}', ${!t.enabled})">${t.enabled ? "暂停" : "启用"}</button>
+            <button class="btn btn-xs btn-danger" onclick="window.deleteTrigger('${esc(t.id)}')">删除</button>
+          </div>
+        </div>`,
+      )
+      .join("");
+  }
+}
+
+window.runTriggerNow = async (id) => {
+  const res = await api(`/triggers/${encodeURIComponent(id)}/run`, { method: "POST", body: "{}" });
+  appendEventLog(`[trigger.run] ${id} wokeBrain=${res.wokeBrain}`);
+  await refreshAutonomyPanel();
+};
+window.toggleTrigger = async (id, enabled) => {
+  await api(`/triggers/${encodeURIComponent(id)}/toggle`, { method: "POST", body: JSON.stringify({ enabled }) });
+  await refreshAutonomyPanel();
+};
+window.deleteTrigger = async (id) => {
+  await api(`/triggers/${encodeURIComponent(id)}`, { method: "DELETE" });
+  await refreshAutonomyPanel();
+};
+
+document.getElementById("btnAutonomy").addEventListener("click", async () => {
+  els.autonomyModal.classList.remove("hidden");
+  await refreshAutonomyPanel();
+});
+
+document.getElementById("btnAddTrigger").addEventListener("click", async () => {
+  const name = els.trgName.value.trim();
+  const kind = els.trgKind.value;
+  const intervalSec = Number(els.trgInterval.value) || 300;
+  const payload = els.trgPayload.value.trim();
+  if (!name || !payload) {
+    alert("请填写名称和命令/提示词");
+    return;
+  }
+  await api("/triggers", {
+    method: "POST",
+    body: JSON.stringify({
+      name,
+      kind,
+      intervalSec,
+      command: kind === "command_watch" ? payload : undefined,
+      prompt: kind === "interval_prompt" ? payload : undefined,
+    }),
+  });
+  els.trgName.value = "";
+  els.trgPayload.value = "";
+  await refreshAutonomyPanel();
+});
+
+document.getElementById("btnSaveNotif").addEventListener("click", async () => {
+  await api("/notifications/config", {
+    method: "POST",
+    body: JSON.stringify({
+      enabled: els.notifEnabled.checked,
+      feishuWebhookUrl: els.notifFeishu.value.trim(),
+      telegramBotToken: els.notifTgToken.value.trim(),
+      telegramChatId: els.notifTgChat.value.trim(),
+      genericWebhookUrl: els.notifGeneric.value.trim(),
+      githubWebhookSecret: els.notifGhSecret.value.trim(),
+    }),
+  });
+  await refreshAutonomyPanel();
+  els.notifHint.textContent = "通知配置已保存！";
+});
+
+document.getElementById("btnTestNotif").addEventListener("click", async () => {
+  const res = await api("/notifications/test", { method: "POST", body: "{}" });
+  els.notifHint.textContent =
+    res.channels.length === 0
+      ? "尚未配置任何通知 URL/Token。"
+      : res.channels.map((c) => `${c.channel}:${c.ok ? "成功" : c.error}`).join(" | ");
+});
+
 document.getElementById("btnFetchModels").addEventListener("click", async () => {
   els.cfgHint.textContent = "正在拉取模型列表...";
   try {
@@ -453,6 +594,9 @@ function connectSse() {
     "task.status_changed",
     "task.cancelled",
     "task.recovered",
+    "task.merged",
+    "trigger.fired",
+    "notification.sent",
     "run.started",
     "run.finished",
     "handoff.triggered",

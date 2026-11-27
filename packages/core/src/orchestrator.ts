@@ -15,6 +15,7 @@ import type {
   HandoffPack,
   HandoffReason,
   KovraConfig,
+  MergeResult,
   NormalizedAgentEvent,
   PermissionMode,
   RoutingPolicy,
@@ -397,6 +398,64 @@ export class KovraOrchestrator {
       cancelled.push(id);
     }
     return cancelled;
+  }
+
+  async mergeTask(
+    taskId: string,
+    options: { commitMessage?: string; cleanupAfterMerge?: boolean; force?: boolean } = {},
+  ): Promise<{ result: MergeResult; task: TaskLedger }> {
+    const task = this.requireTask(taskId);
+    if (
+      this.activeAbortControllers.has(taskId) ||
+      task.status === "RUNNING" ||
+      task.status === "VERIFYING" ||
+      task.status === "HANDING_OFF"
+    ) {
+      throw new Error(`Cannot merge active task ${taskId} (status=${task.status}); stop or wait for it first.`);
+    }
+
+    if (!options.force && task.verifyCommand) {
+      const events = this.ledger.getTaskEvents(taskId, 80);
+      const lastVer = [...events].reverse().find((e) => e.eventType === "verification");
+      const verPayload = lastVer?.payload as VerificationResult | undefined;
+      if (!verPayload || !verPayload.ok) {
+        // Run objective verification right before merge if not yet green.
+        const freshVer = await this.verify(taskId, task.verifyCommand);
+        if (!freshVer.ok) {
+          throw new Error(
+            `Merge blocked by verification gate (\`${task.verifyCommand}\` exited ${freshVer.exitCode}). Fix failures or pass force=true.`,
+          );
+        }
+      }
+    }
+
+    const commitMessage =
+      options.commitMessage?.trim() || `feat(${task.id}): ${task.goal.slice(0, 80)}`;
+    const result = await this.workspace.mergeWorktree({
+      repoPath: task.repoPath,
+      worktreePath: task.worktreePath,
+      branchName: task.branchName,
+      commitMessage,
+      cleanupAfterMerge: options.cleanupAfterMerge !== false,
+    });
+
+    this.ledger.appendEvent({
+      taskId,
+      eventType: "task.merged",
+      payload: result,
+    });
+
+    if (result.ok) {
+      this.transitionTaskStatus(taskId, "DONE", null, null);
+      this.bus.emit({
+        type: "task.merged",
+        taskId,
+        timestamp: Date.now(),
+        data: result as unknown as Record<string, unknown>,
+      });
+    }
+
+    return { result, task: this.requireTask(taskId) };
   }
 
   async handoffTask(taskId: string, options: HandoffOptions = {}): Promise<{

@@ -32,6 +32,8 @@ export class KovraDaemonServer {
   async start(): Promise<{ host: string; port: number; url: string }> {
     // Reconcile any stale RUNNING / VERIFYING / HANDING_OFF tasks from a previous crash/stop.
     this.runtime.ledger.reconcileStaleRuns();
+    this.runtime.notifier.start();
+    this.runtime.eventEngine.start();
 
     this.unsubscribeBus = this.runtime.bus.onAll((event) => {
       this.broadcastSse(event);
@@ -59,6 +61,8 @@ export class KovraDaemonServer {
   }
 
   async stop(): Promise<void> {
+    this.runtime.eventEngine.stop();
+    this.runtime.notifier.stop();
     this.unsubscribeBus?.();
     for (const client of this.sseClients) {
       client.end();
@@ -205,6 +209,112 @@ export class KovraDaemonServer {
         return;
       }
 
+      if (method === "POST" && path === "/events/github") {
+        const rawBody = await readRawBody(req);
+        let payload: Record<string, unknown> = {};
+        try {
+          payload = rawBody ? (JSON.parse(rawBody) as Record<string, unknown>) : {};
+        } catch (err) {
+          throw new HttpBadRequestError(`Invalid GitHub JSON payload: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        const eventType = String(req.headers["x-github-event"] ?? payload.eventType ?? "unknown");
+        const sig = typeof req.headers["x-hub-signature-256"] === "string"
+          ? req.headers["x-hub-signature-256"]
+          : undefined;
+        const outcome = this.runtime.eventEngine.handleGitHubWebhook({
+          eventType,
+          payload,
+          rawBody,
+          signatureHeader: sig,
+          secret: this.runtime.notifier.getRawConfig().githubWebhookSecret,
+        });
+        sendJson(res, outcome.actionTaken === "queued_for_brain" ? 202 : 200, outcome);
+        return;
+      }
+
+      // === Proactive Triggers ===
+      if (method === "GET" && path === "/triggers") {
+        sendJson(res, 200, { triggers: this.runtime.eventEngine.listTriggers() });
+        return;
+      }
+
+      if (method === "POST" && path === "/triggers") {
+        const body = await readJsonBody(req);
+        if (typeof body.name !== "string" || !body.name.trim()) {
+          throw new HttpBadRequestError("Field 'name' is required");
+        }
+        const kind = body.kind === "interval_prompt" ? "interval_prompt" : "command_watch";
+        const trigger = this.runtime.eventEngine.createTrigger({
+          name: body.name,
+          kind,
+          intervalSec: typeof body.intervalSec === "number" ? body.intervalSec : 300,
+          command: typeof body.command === "string" ? body.command : undefined,
+          prompt: typeof body.prompt === "string" ? body.prompt : undefined,
+          enabled: body.enabled !== false,
+        });
+        sendJson(res, 201, { trigger });
+        return;
+      }
+
+      const triggerRunMatch = /^\/triggers\/([^/]+)\/run$/.exec(path);
+      if (method === "POST" && triggerRunMatch) {
+        const id = decodeURIComponent(triggerRunMatch[1]);
+        const result = await this.runtime.eventEngine.runTriggerNow(id);
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const triggerToggleMatch = /^\/triggers\/([^/]+)\/toggle$/.exec(path);
+      if (method === "POST" && triggerToggleMatch) {
+        const id = decodeURIComponent(triggerToggleMatch[1]);
+        const body = await readJsonBody(req);
+        const trigger = this.runtime.eventEngine.toggleTrigger(id, body.enabled !== false);
+        sendJson(res, 200, { trigger });
+        return;
+      }
+
+      const triggerDeleteMatch = /^\/triggers\/([^/]+)$/.exec(path);
+      if (method === "DELETE" && triggerDeleteMatch) {
+        const id = decodeURIComponent(triggerDeleteMatch[1]);
+        this.runtime.eventEngine.deleteTrigger(id);
+        sendJson(res, 200, { ok: true, id });
+        return;
+      }
+
+      // === Notification Channels ===
+      if (method === "GET" && path === "/notifications/config") {
+        sendJson(res, 200, { config: this.runtime.notifier.getConfigSummary() });
+        return;
+      }
+
+      if (method === "POST" && path === "/notifications/config") {
+        const body = await readJsonBody(req);
+        const patch: Record<string, unknown> = {};
+        if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
+        if (typeof body.feishuWebhookUrl === "string") patch.feishuWebhookUrl = body.feishuWebhookUrl.trim() || undefined;
+        if (typeof body.telegramBotToken === "string" && body.telegramBotToken.trim()) {
+          patch.telegramBotToken = body.telegramBotToken.trim();
+        }
+        if (typeof body.telegramChatId === "string") patch.telegramChatId = body.telegramChatId.trim() || undefined;
+        if (typeof body.genericWebhookUrl === "string") patch.genericWebhookUrl = body.genericWebhookUrl.trim() || undefined;
+        if (typeof body.githubWebhookSecret === "string" && body.githubWebhookSecret.trim()) {
+          patch.githubWebhookSecret = body.githubWebhookSecret.trim();
+        }
+        this.runtime.updateNotificationConfig(patch);
+        sendJson(res, 200, { ok: true, config: this.runtime.notifier.getConfigSummary() });
+        return;
+      }
+
+      if (method === "POST" && path === "/notifications/test") {
+        const result = await this.runtime.notifier.send({
+          level: "info",
+          title: "Kovra 通知连通性测试",
+          body: `来自 ${this.runtime.repoPath} 的测试消息，主动触达通道已正常工作！`,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
       // === Drivers ===
       if (method === "GET" && path === "/drivers") {
         const health = await this.runtime.router.probeAll();
@@ -304,6 +414,23 @@ export class KovraDaemonServer {
         }
         await this.runtime.workspace.removeWorktree(task.repoPath, task.worktreePath, task.branchName);
         sendJson(res, 200, { ok: true, taskId, removedWorktree: task.worktreePath, removedBranch: task.branchName });
+        return;
+      }
+
+      const mergeMatch = /^\/tasks\/([^/]+)\/merge$/.exec(path);
+      if (method === "POST" && mergeMatch) {
+        const taskId = decodeURIComponent(mergeMatch[1]);
+        const body = await readJsonBody(req);
+        const { result, task } = await this.runtime.orchestrator.mergeTask(taskId, {
+          commitMessage: typeof body.commitMessage === "string" ? body.commitMessage : undefined,
+          cleanupAfterMerge: body.cleanupAfterMerge !== false,
+          force: body.force === true,
+        });
+        if (!result.ok) {
+          sendJson(res, 409, { ok: false, result, task, error: result.error });
+          return;
+        }
+        sendJson(res, 200, { ok: true, result, task });
         return;
       }
 
@@ -501,11 +628,19 @@ export class KovraDaemonServer {
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
-      if (/^Task not found\b/i.test(message) || /^No open escalation found\b/i.test(message)) {
+      if (/^Task not found\b/i.test(message) || /^Trigger not found\b/i.test(message) || /^No open escalation found\b/i.test(message)) {
         sendJson(res, 404, { error: message });
         return;
       }
-      if (/^Unknown driver\b/i.test(message) || /^No verification command\b/i.test(message)) {
+      if (/^Invalid GitHub webhook signature\b/i.test(message)) {
+        sendJson(res, 401, { error: message });
+        return;
+      }
+      if (/^Cannot merge active task\b/i.test(message) || /^Merge blocked by verification gate\b/i.test(message)) {
+        sendJson(res, 409, { error: message });
+        return;
+      }
+      if (/^Unknown driver\b/i.test(message) || /^No verification command\b/i.test(message) || /^Trigger kind\b/i.test(message)) {
         sendJson(res, 400, { error: message });
         return;
       }
@@ -536,12 +671,16 @@ function sendJson(res: ServerResponse, status: number, data: unknown): void {
   res.end(JSON.stringify(data, null, 2));
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readRawBody(req: IncomingMessage): Promise<string> {
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
   }
-  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const raw = (await readRawBody(req)).trim();
   if (!raw) return {};
   try {
     const parsed = JSON.parse(raw);

@@ -16,6 +16,7 @@ import type {
   TaskDecision,
   TaskLedger,
   TaskStatus,
+  TriggerRecord,
 } from "./types.ts";
 
 interface TaskRow {
@@ -134,6 +135,20 @@ interface BrainMessageRow {
   role: string;
   content: string;
   tool_calls_json: string | null;
+  created_at: number;
+}
+
+interface TriggerRow {
+  id: string;
+  name: string;
+  kind: string;
+  enabled: number;
+  interval_sec: number;
+  command: string | null;
+  prompt: string | null;
+  last_run_at: number | null;
+  last_status: string | null;
+  last_output: string | null;
   created_at: number;
 }
 
@@ -274,6 +289,20 @@ export class LedgerStore {
         role TEXT NOT NULL,
         content TEXT NOT NULL,
         tool_calls_json TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS triggers (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        enabled INTEGER NOT NULL,
+        interval_sec INTEGER NOT NULL,
+        command TEXT,
+        prompt TEXT,
+        last_run_at INTEGER,
+        last_status TEXT,
+        last_output TEXT,
         created_at INTEGER NOT NULL
       );
     `);
@@ -751,6 +780,85 @@ export class LedgerStore {
 
   clearBrainMessages(): void {
     this.db.prepare("DELETE FROM brain_messages").run();
+  }
+
+  upsertTrigger(trigger: TriggerRecord): void {
+    this.db
+      .prepare(`
+        INSERT INTO triggers (
+          id, name, kind, enabled, interval_sec, command, prompt,
+          last_run_at, last_status, last_output, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          kind = excluded.kind,
+          enabled = excluded.enabled,
+          interval_sec = excluded.interval_sec,
+          command = excluded.command,
+          prompt = excluded.prompt
+      `)
+      .run(
+        trigger.id,
+        trigger.name,
+        trigger.kind,
+        trigger.enabled ? 1 : 0,
+        trigger.intervalSec,
+        trigger.command ?? null,
+        trigger.prompt ?? null,
+        trigger.lastRunAt ?? null,
+        trigger.lastStatus ?? null,
+        trigger.lastOutput ?? null,
+        trigger.createdAt,
+      );
+  }
+
+  listTriggers(): TriggerRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM triggers ORDER BY created_at DESC")
+      .all() as unknown as TriggerRow[];
+    return rows.map((r) => ({
+      id: r.id,
+      name: r.name,
+      kind: r.kind as TriggerRecord["kind"],
+      enabled: r.enabled === 1,
+      intervalSec: r.interval_sec,
+      command: r.command ?? undefined,
+      prompt: r.prompt ?? undefined,
+      lastRunAt: r.last_run_at ?? undefined,
+      lastStatus: (r.last_status ?? undefined) as TriggerRecord["lastStatus"],
+      lastOutput: r.last_output ?? undefined,
+      createdAt: r.created_at,
+    }));
+  }
+
+  getTrigger(id: string): TriggerRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM triggers WHERE id = ?")
+      .get(id) as TriggerRow | undefined;
+    if (!row) return undefined;
+    return {
+      id: row.id,
+      name: row.name,
+      kind: row.kind as TriggerRecord["kind"],
+      enabled: row.enabled === 1,
+      intervalSec: row.interval_sec,
+      command: row.command ?? undefined,
+      prompt: row.prompt ?? undefined,
+      lastRunAt: row.last_run_at ?? undefined,
+      lastStatus: (row.last_status ?? undefined) as TriggerRecord["lastStatus"],
+      lastOutput: row.last_output ?? undefined,
+      createdAt: row.created_at,
+    };
+  }
+
+  updateTriggerRun(id: string, status: TriggerRecord["lastStatus"], output: string): void {
+    this.db
+      .prepare("UPDATE triggers SET last_run_at = ?, last_status = ?, last_output = ? WHERE id = ?")
+      .run(Date.now(), status ?? null, output.slice(0, 1200), id);
+  }
+
+  deleteTrigger(id: string): void {
+    this.db.prepare("DELETE FROM triggers WHERE id = ?").run(id);
   }
 
   private hydrateTask(row: TaskRow): TaskLedger {
