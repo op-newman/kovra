@@ -295,6 +295,7 @@ export interface KovraSystemEvent {
     | "run.finished"
     | "handoff.compiled"
     | "handoff.triggered"
+    | "consult.started"
     | "consult.completed"
     | "escalation.opened"
     | "escalation.resolved"

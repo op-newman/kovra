@@ -884,3 +884,110 @@ test("captureSnapshot includes synthetic diff for untracked files, HTTP returns 
     rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("consult() handles quota_error by placing limited peer in cooldown and failing over instead of returning '(no response)'", async () => {
+  const repoDir = createTempGitRepo();
+  const dataDir = join(repoDir, ".kovra");
+
+  try {
+    const claudeLimited = new MockDriver({
+      id: "claude-code",
+      strengths: ["review"],
+      handler: async function* () {
+        yield { type: "quota_error", rawMessage: "Claude Code api_retry attempt 2: HTTP 429 (rate_limit)" };
+      },
+    });
+
+    const codexHealthy = new MockDriver({
+      id: "codex",
+      strengths: ["implement", "review"],
+      handler: async function* (input) {
+        if (input.role === "implement") {
+          writeFileSync(join(input.worktreePath, "math.mjs"), "export function add(a, b) { return a + b; }\n", "utf8");
+          yield { type: "completed", summary: "Implemented add()." };
+          return;
+        }
+        yield { type: "completed", summary: "Peer review OK: add() handles arithmetic cleanly." };
+      },
+    });
+
+    const runtime = createKovraRuntime({
+      repoPath: repoDir,
+      dataDir,
+      drivers: [claudeLimited, codexHealthy],
+    });
+
+    const events: string[] = [];
+    runtime.bus.onAll((e) => events.push(`${e.type}:${e.driverId ?? "-"}`));
+
+    try {
+      const task = await runtime.orchestrator.createTask({
+        repoPath: repoDir,
+        goal: "Fix add()",
+        verifyCommand: "node check.mjs",
+      });
+      await runtime.orchestrator.runTask(task.id, { driverId: "codex" });
+
+      const record = await runtime.orchestrator.consult(task.id, {
+        question: "Review math.mjs diff",
+      });
+
+      // Must NOT return '(no response)'; must have put claude-code into cooldown and failed over to codex.
+      assert.equal(record.driverId, "codex");
+      assert.match(record.answer, /Failover note: claude-code rate-limited/);
+      assert.match(record.answer, /Peer review OK/);
+      assert.ok(runtime.ledger.getActiveCooldown("claude-code"));
+      assert.ok(events.includes("consult.started:claude-code"));
+      assert.ok(events.includes("driver.cooldown:claude-code"));
+      assert.ok(events.includes("consult.started:codex"));
+      assert.ok(events.includes("consult.completed:codex"));
+    } finally {
+      runtime.close();
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("KovraSuperBrain persists visible error message when background wakeup turn fails", async () => {
+  const repoDir = createTempGitRepo();
+  const dataDir = join(repoDir, ".kovra");
+
+  try {
+    const runtime = createKovraRuntime({
+      repoPath: repoDir,
+      dataDir,
+      drivers: [],
+      configOverrides: {
+        brain: {
+          enabled: true,
+          baseUrl: "http://mock/v1",
+          apiKey: "mock",
+          model: "gpt-6.1-sol",
+          eventBatchWindowMs: 30,
+        },
+      },
+      brainCompleter: async () => {
+        throw new Error("Simulated Brain LLM 120s timeout");
+      },
+    });
+
+    try {
+      runtime.brain.enqueueExternalEvent("worker.completed", "Task task_demo finished.");
+      let foundErrorMsg = false;
+      for (let i = 0; i < 20; i += 1) {
+        await new Promise((r) => setTimeout(r, 80));
+        const msgs = runtime.brain.getHistory(10);
+        if (msgs.some((m) => m.role === "assistant" && m.content.includes("Simulated Brain LLM 120s timeout"))) {
+          foundErrorMsg = true;
+          break;
+        }
+      }
+      assert.equal(foundErrorMsg, true, "Expected visible error notice in brain_messages");
+    } finally {
+      runtime.close();
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});

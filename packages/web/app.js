@@ -457,6 +457,7 @@ function connectSse() {
     "run.finished",
     "handoff.triggered",
     "handoff.compiled",
+    "consult.started",
     "consult.completed",
     "escalation.opened",
     "escalation.resolved",

@@ -24,7 +24,7 @@ import type {
   WorkflowStageSpec,
   WorkspaceAdapter,
 } from "./types.ts";
-import { RunWatchdog } from "./watchdog.ts";
+import { isQuotaErrorMessage, RunWatchdog } from "./watchdog.ts";
 
 export interface CreateTaskInput {
   repoPath: string;
@@ -481,35 +481,12 @@ export class KovraOrchestrator {
 
   /**
    * Primitive 3: consult — lightweight read-only heterogeneous peer consultation ("ask a peer agent").
+   * Automatically handles quota/rate-limit errors by placing the limited driver in cooldown and failing over
+   * to another healthy peer rather than swallowing the error as "(no response)".
    */
   async consult(taskId: string, options: ConsultOptions): Promise<ConsultationRecord> {
     const task = this.requireTask(taskId);
     const lastDriver = task.runs.at(-1)?.driverId;
-
-    // Prefer a genuinely different peer driver when none is explicitly specified.
-    let driver: AgentDriver;
-    if (options.driverId) {
-      driver = await this.router.selectDriver({
-        role: "review",
-        policy: task.routingPolicy,
-        explicitDriverId: options.driverId,
-      });
-    } else {
-      try {
-        driver = await this.router.selectDriver({
-          role: "review",
-          policy: task.routingPolicy,
-          excludeDrivers: lastDriver ? [lastDriver] : [],
-        });
-      } catch {
-        // Fallback to any available driver if only one engine is installed.
-        driver = await this.router.selectDriver({
-          role: "review",
-          policy: task.routingPolicy,
-        });
-      }
-    }
-
     const snapshot =
       options.includeDiff !== false
         ? await this.workspace.captureSnapshot(task.worktreePath, task.branchName)
@@ -531,58 +508,198 @@ export class KovraOrchestrator {
         "## Current Workspace Snapshot",
         `Changed files: ${snapshot.changedFiles.join(", ") || "(none)"}`,
       );
+      if (snapshot.untrackedFiles.length > 0) {
+        promptParts.push(`New untracked files: ${snapshot.untrackedFiles.join(", ")}`);
+      }
       if (snapshot.diffExcerpt) {
         promptParts.push("```diff", snapshot.diffExcerpt, "```");
       }
     }
+    const promptText = promptParts.join("\n");
 
-    const controller = new AbortController();
-    const runId = `cns_${randomUUID().slice(0, 8)}`;
-    let answer = "";
+    const triedDrivers = new Set<string>();
+    const failoverNotes: string[] = [];
+    let explicitDriverId = options.driverId;
+    let lastFailure = "No available peer driver returned a valid response";
 
-    const stream = driver.startRun({
-      runId,
-      taskId,
-      worktreePath: task.worktreePath,
-      prompt: promptParts.join("\n"),
-      role: "review",
-      permissionMode: "read-only",
-      signal: controller.signal,
-    });
-
-    for await (const event of stream) {
-      if (event.type === "message") {
-        answer = event.text;
-      } else if (event.type === "completed" && event.summary) {
-        answer = event.summary;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      let driver: AgentDriver;
+      try {
+        if (explicitDriverId) {
+          driver = await this.router.selectDriver({
+            role: "review",
+            policy: task.routingPolicy,
+            explicitDriverId,
+          });
+          explicitDriverId = undefined;
+        } else {
+          // Prefer a heterogeneous peer (different from lastDriver and not yet tried).
+          const preferExcluded = new Set<string>(triedDrivers);
+          if (lastDriver) preferExcluded.add(lastDriver);
+          try {
+            driver = await this.router.selectDriver({
+              role: "review",
+              policy: task.routingPolicy,
+              excludeDrivers: [...preferExcluded],
+            });
+          } catch {
+            // Fallback to any healthy driver not yet tried (e.g. independent read-only review on same engine).
+            driver = await this.router.selectDriver({
+              role: "review",
+              policy: task.routingPolicy,
+              excludeDrivers: [...triedDrivers],
+            });
+          }
+        }
+      } catch (selectErr) {
+        if (attempt > 0) {
+          throw new Error(
+            `Peer consultation failed after trying [${[...triedDrivers].join(", ")}]: ${lastFailure}`,
+          );
+        }
+        throw selectErr;
       }
+
+      triedDrivers.add(driver.profile.id);
+      const runId = `cns_${randomUUID().slice(0, 8)}`;
+
+      this.bus.emit({
+        type: "consult.started",
+        taskId,
+        runId,
+        driverId: driver.profile.id,
+        timestamp: Date.now(),
+        data: { question: options.question, attempt: attempt + 1 },
+      });
+
+      const controller = new AbortController();
+      const timeoutMs = Math.max(60_000, this.config.watchdog.stallTimeoutMs);
+      const timer = setTimeout(() => {
+        controller.abort();
+        void driver.interrupt?.(runId);
+      }, timeoutMs);
+
+      let answer = "";
+      let quotaFailure: { message: string; retryAfterSec?: number } | undefined;
+      let fatalError: string | undefined;
+
+      try {
+        const stream = driver.startRun({
+          runId,
+          taskId,
+          worktreePath: task.worktreePath,
+          prompt: promptText,
+          role: "review",
+          permissionMode: "read-only",
+          signal: controller.signal,
+        });
+
+        for await (const event of stream) {
+          if (event.type === "message") {
+            answer = event.text;
+          } else if (event.type === "completed" && event.summary) {
+            answer = event.summary;
+          } else if (event.type === "quota_error") {
+            quotaFailure = { message: event.rawMessage, retryAfterSec: event.retryAfterSec };
+            controller.abort();
+            await driver.interrupt?.(runId);
+            break;
+          } else if (event.type === "error") {
+            if (isQuotaErrorMessage(event.message)) {
+              quotaFailure = { message: event.message };
+              controller.abort();
+              await driver.interrupt?.(runId);
+              break;
+            }
+            if (event.fatal) {
+              fatalError = event.message;
+              break;
+            }
+          }
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isQuotaErrorMessage(msg)) {
+          quotaFailure = { message: msg };
+        } else {
+          fatalError = msg;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (quotaFailure) {
+        const cooldownSec = Math.max(
+          quotaFailure.retryAfterSec ?? 0,
+          this.config.watchdog.defaultCooldownSec,
+        );
+        const cd = this.ledger.setDriverCooldown(driver.profile.id, quotaFailure.message, cooldownSec);
+        this.bus.emit({
+          type: "watchdog.alert",
+          taskId,
+          runId,
+          driverId: driver.profile.id,
+          timestamp: Date.now(),
+          data: { action: "failover", reason: "RATE_LIMITED", detail: quotaFailure.message },
+        });
+        this.bus.emit({
+          type: "driver.cooldown",
+          taskId,
+          driverId: driver.profile.id,
+          timestamp: Date.now(),
+          data: { reason: cd.reason, untilTs: cd.untilTs },
+        });
+        lastFailure = `${driver.profile.id} rate-limited: ${quotaFailure.message}`;
+        failoverNotes.push(lastFailure);
+        continue;
+      }
+
+      if (fatalError) {
+        lastFailure = `${driver.profile.id} error: ${fatalError}`;
+        failoverNotes.push(lastFailure);
+        continue;
+      }
+
+      const trimmed = answer.trim();
+      if (!trimmed) {
+        lastFailure = `${driver.profile.id} returned empty response`;
+        failoverNotes.push(lastFailure);
+        continue;
+      }
+
+      const finalAnswer =
+        failoverNotes.length > 0
+          ? `[Failover note: ${failoverNotes.join("; ")} — answered by ${driver.profile.id}]\n\n${trimmed}`
+          : trimmed;
+
+      const record: ConsultationRecord = {
+        id: `consult_${randomUUID().slice(0, 8)}`,
+        taskId,
+        driverId: driver.profile.id,
+        question: options.question,
+        answer: finalAnswer,
+        createdAt: Date.now(),
+      };
+
+      this.ledger.addConsultation(record);
+      this.ledger.appendEvent({
+        taskId,
+        driverId: driver.profile.id,
+        eventType: "consult.completed",
+        payload: record,
+      });
+      this.bus.emit({
+        type: "consult.completed",
+        taskId,
+        driverId: driver.profile.id,
+        timestamp: record.createdAt,
+        data: { consultationId: record.id, question: record.question, answer: record.answer },
+      });
+
+      return record;
     }
 
-    const record: ConsultationRecord = {
-      id: `consult_${randomUUID().slice(0, 8)}`,
-      taskId,
-      driverId: driver.profile.id,
-      question: options.question,
-      answer: answer.trim() || "(no response)",
-      createdAt: Date.now(),
-    };
-
-    this.ledger.addConsultation(record);
-    this.ledger.appendEvent({
-      taskId,
-      driverId: driver.profile.id,
-      eventType: "consult.completed",
-      payload: record,
-    });
-    this.bus.emit({
-      type: "consult.completed",
-      taskId,
-      driverId: driver.profile.id,
-      timestamp: record.createdAt,
-      data: { consultationId: record.id, question: record.question, answer: record.answer },
-    });
-
-    return record;
+    throw new Error(`Peer consultation failed on task ${taskId}: ${lastFailure}`);
   }
 
   /**

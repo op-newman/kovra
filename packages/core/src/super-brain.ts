@@ -329,10 +329,23 @@ export class KovraSuperBrain {
           .join("\n")}\n\nDecide whether to take a follow-up action (e.g. inspect full output, consult peer, verify, handoff, dispatch next step) or summarize concise progress to the user.`;
         return this.runBrainTurn("event", digest);
       }).catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
+        const errorRecord: BrainMessageRecord = {
+          id: `bm_${randomUUID().slice(0, 8)}`,
+          role: "assistant",
+          content: `⚠️ 后台事件唤醒处理中断：${message}\n你可以在聊天框发送“继续汇总当前任务进展”让我重试。`,
+          createdAt: Date.now(),
+        };
+        this.orchestrator.ledger.appendBrainMessage(errorRecord);
+        this.orchestrator.bus.emit({
+          type: "brain.message",
+          timestamp: errorRecord.createdAt,
+          data: errorRecord as unknown as Record<string, unknown>,
+        });
         this.orchestrator.bus.emit({
           type: "brain.error",
           timestamp: Date.now(),
-          data: { message: err instanceof Error ? err.message : String(err) },
+          data: { message },
         });
       });
     }, delayMs);

@@ -52,7 +52,7 @@ export class OpenAiCompatibleClient {
     this.baseUrl = config.baseUrl.replace(/\/+$/, "");
     this.apiKey = config.apiKey;
     this.model = config.model;
-    this.timeoutMs = config.timeoutMs ?? 60_000;
+    this.timeoutMs = config.timeoutMs ?? 120_000;
   }
 
   async listModels(): Promise<string[]> {
@@ -85,51 +85,76 @@ export class OpenAiCompatibleClient {
       body.temperature = params.temperature;
     }
 
-    const res = await this.fetchWithTimeout(`${this.baseUrl}/chat/completions`, {
-      method: "POST",
-      headers: this.headers(),
-      body: JSON.stringify(body),
-    });
+    const maxAttempts = 2;
+    let lastError: Error | undefined;
 
-    if (!res.ok) {
-      const errText = await res.text();
-      throw new Error(`Brain LLM request failed (${res.status}): ${errText.slice(0, 600)}`);
-    }
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const res = await this.fetchWithTimeout(`${this.baseUrl}/chat/completions`, {
+          method: "POST",
+          headers: this.headers(),
+          body: JSON.stringify(body),
+        });
 
-    const json = (await res.json()) as {
-      model?: string;
-      choices?: Array<{
-        message?: OpenAiChatMessage;
-        finish_reason?: string;
-      }>;
-      usage?: {
-        prompt_tokens?: number;
-        completion_tokens?: number;
-        total_tokens?: number;
-      };
-    };
-
-    const choice = json.choices?.[0];
-    if (!choice?.message) {
-      throw new Error(`Brain LLM returned empty choices: ${JSON.stringify(json).slice(0, 400)}`);
-    }
-
-    return {
-      message: {
-        role: "assistant",
-        content: choice.message.content ?? null,
-        tool_calls: choice.message.tool_calls,
-      },
-      finishReason: choice.finish_reason ?? "stop",
-      model: json.model ?? this.model,
-      usage: json.usage
-        ? {
-            promptTokens: json.usage.prompt_tokens ?? 0,
-            completionTokens: json.usage.completion_tokens ?? 0,
-            totalTokens: json.usage.total_tokens ?? 0,
+        if (!res.ok) {
+          const errText = await res.text();
+          const err = new Error(`Brain LLM request failed (${res.status}): ${errText.slice(0, 600)}`);
+          const retryable = res.status === 429 || res.status >= 500;
+          if (retryable && attempt < maxAttempts) {
+            lastError = err;
+            await new Promise((r) => setTimeout(r, 1500 * attempt));
+            continue;
           }
-        : undefined,
-    };
+          throw err;
+        }
+
+        const json = (await res.json()) as {
+          model?: string;
+          choices?: Array<{
+            message?: OpenAiChatMessage;
+            finish_reason?: string;
+          }>;
+          usage?: {
+            prompt_tokens?: number;
+            completion_tokens?: number;
+            total_tokens?: number;
+          };
+        };
+
+        const choice = json.choices?.[0];
+        if (!choice?.message) {
+          throw new Error(`Brain LLM returned empty choices: ${JSON.stringify(json).slice(0, 400)}`);
+        }
+
+        return {
+          message: {
+            role: "assistant",
+            content: choice.message.content ?? null,
+            tool_calls: choice.message.tool_calls,
+          },
+          finishReason: choice.finish_reason ?? "stop",
+          model: json.model ?? this.model,
+          usage: json.usage
+            ? {
+                promptTokens: json.usage.prompt_tokens ?? 0,
+                completionTokens: json.usage.completion_tokens ?? 0,
+                totalTokens: json.usage.total_tokens ?? 0,
+              }
+            : undefined,
+        };
+      } catch (err) {
+        const error = err instanceof Error ? err : new Error(String(err));
+        const isAbortOrNetwork = error.name === "AbortError" || /fetch failed|ECONNRESET|ETIMEDOUT/i.test(error.message);
+        if (isAbortOrNetwork && attempt < maxAttempts) {
+          lastError = error;
+          await new Promise((r) => setTimeout(r, 1500 * attempt));
+          continue;
+        }
+        throw error;
+      }
+    }
+
+    throw lastError ?? new Error("Brain LLM request failed");
   }
 
   private headers(): Record<string, string> {
