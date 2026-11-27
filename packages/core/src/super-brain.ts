@@ -1,0 +1,885 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  OpenAiCompatibleClient,
+  type OpenAiChatMessage,
+  type OpenAiChatResponse,
+  type OpenAiToolCall,
+  type OpenAiToolDefinition,
+} from "./openai-client.ts";
+import type { KovraOrchestrator } from "./orchestrator.ts";
+import type { AgentRole, BrainConfig, BrainMessageRecord, TaskLedger } from "./types.ts";
+
+export interface BrainToolExecution {
+  tool: string;
+  args: Record<string, unknown>;
+  ok: boolean;
+  result: unknown;
+}
+
+export interface BrainTurnResult {
+  reply: string;
+  toolExecutions: BrainToolExecution[];
+  model?: string;
+}
+
+export type BrainChatCompleter = (params: {
+  messages: OpenAiChatMessage[];
+  tools: OpenAiToolDefinition[];
+}) => Promise<OpenAiChatResponse>;
+
+export interface ActiveWorkerInfo {
+  taskId: string;
+  driverId?: string;
+  role: AgentRole;
+  startedAt: number;
+  goal: string;
+}
+
+const BRAIN_TOOLS: OpenAiToolDefinition[] = [
+  {
+    type: "function",
+    function: {
+      name: "create_and_dispatch_task",
+      description:
+        "Create a new isolated Git worktree task and asynchronously launch a heterogeneous coding worker (codex, claude-code, or dsh) in the background. Use this for coding, debugging, refactoring, or research tasks so the Brain stays non-blocking.",
+      parameters: {
+        type: "object",
+        properties: {
+          goal: { type: "string", description: "Clear, self-contained engineering goal for the worker." },
+          driverId: {
+            type: "string",
+            description: "Optional preferred driver ('codex', 'claude-code', 'dsh'). Omit for automatic policy routing.",
+          },
+          role: {
+            type: "string",
+            enum: ["architect", "implement", "fix", "research", "review"],
+            description: "Worker role. Defaults to 'implement'.",
+          },
+          verifyCommand: {
+            type: "string",
+            description: "Optional shell command to objectively verify the worktree (e.g. 'npm test').",
+          },
+          acceptanceCriteria: {
+            type: "array",
+            items: { type: "string" },
+            description: "Concrete acceptance criteria the worker must satisfy.",
+          },
+        },
+        required: ["goal"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "dispatch_worker",
+      description:
+        "Asynchronously dispatch a follow-up worker run on an existing task's worktree (e.g. fix review findings, continue next step).",
+      parameters: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          instruction: { type: "string", description: "Focused instruction for this run." },
+          driverId: { type: "string", description: "Optional explicit driver id." },
+          role: { type: "string", enum: ["architect", "implement", "fix", "research", "review"] },
+        },
+        required: ["taskId", "instruction"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "handoff_task",
+      description:
+        "Compile a structured Handoff Pack (with live git diff, decisions, dead-ends) and asynchronously transfer an existing task to another heterogeneous agent.",
+      parameters: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          toDriver: { type: "string", description: "Target driver id (e.g. 'codex', 'claude-code', 'dsh'). Omit to auto-pick a different healthy driver." },
+          nextStepInstruction: { type: "string", description: "Clear handoff guidance for the receiving agent." },
+        },
+        required: ["taskId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "consult_peer",
+      description:
+        "Lightweight read-only consultation with a heterogeneous peer agent on an existing task and its live git diff (does not modify files). Great for second opinions, code review, or spotting edge cases.",
+      parameters: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          question: { type: "string", description: "Specific technical question or review request." },
+          driverId: { type: "string", description: "Optional peer driver id; defaults to a different driver from the last author." },
+        },
+        required: ["taskId", "question"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "verify_task",
+      description: "Run an objective verification command (tests/build/lint) inside a task's worktree and return pass/fail output.",
+      parameters: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          command: { type: "string", description: "Optional command override; uses task's verifyCommand if omitted." },
+        },
+        required: ["taskId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "escalate_to_human",
+      description:
+        "Pause a task in WAITING_APPROVAL when human judgment is genuinely needed (ambiguous requirements, irreversible high-risk action, or unresolved disagreement between models).",
+      parameters: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          question: { type: "string" },
+          reason: { type: "string" },
+          options: { type: "array", items: { type: "string" } },
+        },
+        required: ["taskId", "question", "reason"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "inspect_task",
+      description:
+        "Get detailed task ledger state, runs (with full summary of latest run up to 5000 chars), decisions, dead-ends, consultations, and live git diff snapshot for a task.",
+      parameters: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+        },
+        required: ["taskId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "get_run_output",
+      description:
+        "Read the full un-truncated report/summary produced by a specific worker run (up to 16000 chars). Defaults to the latest run of the task.",
+      parameters: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          runId: { type: "string", description: "Optional specific run id; defaults to latest run." },
+        },
+        required: ["taskId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "cancel_task",
+      description: "Immediately stop/interrupt a running background task and terminate its worker process.",
+      parameters: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          reason: { type: "string" },
+        },
+        required: ["taskId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "save_repo_memory",
+      description: "Persist a reusable repository convention, user preference, or agent-routing lesson into long-term shared memory.",
+      parameters: {
+        type: "object",
+        properties: {
+          key: { type: "string" },
+          content: { type: "string" },
+          scope: { type: "string", enum: ["repo", "global"] },
+        },
+        required: ["key", "content"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "clear_driver_cooldown",
+      description: "Clear an active rate-limit cooldown for a driver when the user asks to retry it.",
+      parameters: {
+        type: "object",
+        properties: {
+          driverId: { type: "string" },
+        },
+        required: ["driverId"],
+      },
+    },
+  },
+];
+
+export class KovraSuperBrain {
+  private readonly orchestrator: KovraOrchestrator;
+  private readonly repoPath: string;
+  private config: BrainConfig;
+  private customCompleter?: BrainChatCompleter;
+
+  private readonly activeWorkers = new Map<string, ActiveWorkerInfo>();
+  private readonly pendingSystemEvents: Array<{ source: string; summary: string; taskId?: string; createdAt: number }> = [];
+  private readonly inspectedTaskTimestamps = new Map<string, number>();
+  private batchTimer?: ReturnType<typeof setTimeout>;
+  private processingQueue: Promise<unknown> = Promise.resolve();
+  private thinking = false;
+
+  constructor(deps: {
+    orchestrator: KovraOrchestrator;
+    repoPath: string;
+    config: BrainConfig;
+    completer?: BrainChatCompleter;
+  }) {
+    this.orchestrator = deps.orchestrator;
+    this.repoPath = deps.repoPath;
+    this.config = { ...deps.config };
+    this.customCompleter = deps.completer;
+  }
+
+  getConfigSummary(): Omit<BrainConfig, "apiKey"> & { hasApiKey: boolean; thinking: boolean } {
+    return {
+      enabled: this.config.enabled,
+      baseUrl: this.config.baseUrl,
+      model: this.config.model,
+      autoCompactThreshold: this.config.autoCompactThreshold,
+      eventBatchWindowMs: this.config.eventBatchWindowMs,
+      hasApiKey: Boolean(this.config.apiKey),
+      thinking: this.thinking,
+    };
+  }
+
+  updateConfig(patch: Partial<BrainConfig>): void {
+    this.config = { ...this.config, ...patch };
+  }
+
+  getActiveWorkers(): ActiveWorkerInfo[] {
+    return [...this.activeWorkers.values()];
+  }
+
+  markWorkerStopped(taskId: string): void {
+    this.activeWorkers.delete(taskId);
+  }
+
+  clearAllActiveWorkers(): void {
+    this.activeWorkers.clear();
+  }
+
+  getHistory(limit = 60): BrainMessageRecord[] {
+    return this.orchestrator.ledger.listBrainMessages(limit);
+  }
+
+  resetHistory(): void {
+    this.orchestrator.ledger.clearBrainMessages();
+    this.orchestrator.bus.emit({
+      type: "brain.status",
+      timestamp: Date.now(),
+      data: { thinking: false, reset: true },
+    });
+  }
+
+  /**
+   * Queue an asynchronous system/worker/external event for batched Brain processing (DeepSeek Super-Agent batching).
+   */
+  enqueueExternalEvent(source: string, summary: string, taskId?: string): void {
+    if (!this.config.enabled && !this.customCompleter) return;
+    if (!this.customCompleter && (!this.config.baseUrl || !this.config.model)) return;
+
+    this.pendingSystemEvents.push({ source, summary, taskId, createdAt: Date.now() });
+    if (this.batchTimer) return;
+
+    const delayMs = this.config.eventBatchWindowMs ?? 1000;
+    this.batchTimer = setTimeout(() => {
+      this.batchTimer = undefined;
+      const batch = this.pendingSystemEvents.splice(0, this.pendingSystemEvents.length);
+      if (batch.length === 0) return;
+
+      void this.enqueueSerialized(async () => {
+        // Deduplicate events for tasks that the Brain already inspected after the event occurred.
+        const fresh = batch.filter((item) => {
+          if (!item.taskId) return true;
+          const inspectedAt = this.inspectedTaskTimestamps.get(item.taskId) ?? 0;
+          return item.createdAt > inspectedAt;
+        });
+        if (fresh.length === 0) return;
+        const digest = `Background events arrived (${fresh.length}):\n${fresh
+          .map((item) => `- [${item.source}] ${item.summary}`)
+          .join("\n")}\n\nDecide whether to take a follow-up action (e.g. inspect full output, consult peer, verify, handoff, dispatch next step) or summarize concise progress to the user.`;
+        return this.runBrainTurn("event", digest);
+      }).catch((err) => {
+        this.orchestrator.bus.emit({
+          type: "brain.error",
+          timestamp: Date.now(),
+          data: { message: err instanceof Error ? err.message : String(err) },
+        });
+      });
+    }, delayMs);
+    this.batchTimer.unref?.();
+  }
+
+  /**
+   * User sends a direct message to the Super Brain (serialized cleanly with background event turns).
+   */
+  async chat(userMessage: string): Promise<BrainTurnResult> {
+    return this.enqueueSerialized(() => this.runBrainTurn("user", userMessage));
+  }
+
+  private enqueueSerialized<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.processingQueue.then(fn, fn);
+    this.processingQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private async runBrainTurn(kind: "user" | "event", content: string): Promise<BrainTurnResult> {
+    if (!this.customCompleter && (!this.config.baseUrl || !this.config.model)) {
+      throw new Error("Super Brain LLM is not configured. Set baseUrl, apiKey, and model in .kovra/config.json or Web UI.");
+    }
+
+    this.thinking = true;
+    this.orchestrator.bus.emit({
+      type: "brain.status",
+      timestamp: Date.now(),
+      data: { thinking: true, trigger: kind },
+    });
+
+    try {
+      const userRecord: BrainMessageRecord = {
+        id: `bm_${randomUUID().slice(0, 8)}`,
+        role: kind === "user" ? "user" : "system_event",
+        content,
+        createdAt: Date.now(),
+      };
+      this.orchestrator.ledger.appendBrainMessage(userRecord);
+      this.orchestrator.bus.emit({
+        type: "brain.message",
+        timestamp: userRecord.createdAt,
+        data: userRecord as unknown as Record<string, unknown>,
+      });
+
+      const systemPrompt = await this.buildSystemPrompt();
+      const historyRecords = this.orchestrator.ledger.listBrainMessages(
+        this.config.autoCompactThreshold ?? 40,
+      );
+
+      const messages: OpenAiChatMessage[] = [
+        { role: "system", content: systemPrompt },
+        ...historyRecords.map((m): OpenAiChatMessage => ({
+          role: m.role === "assistant" ? "assistant" : "user",
+          content: m.role === "system_event" ? `[SYSTEM EVENT]\n${m.content}` : m.content,
+        })),
+      ];
+
+      const completer = this.getCompleter();
+      const toolExecutions: BrainToolExecution[] = [];
+      let finalReply = "";
+      let usedModel: string | undefined = this.config.model;
+
+      // Multi-step tool loop inside a single Brain turn (capped at 12 tool rounds).
+      for (let round = 0; round < 12; round += 1) {
+        const res = await completer({ messages, tools: BRAIN_TOOLS });
+        usedModel = res.model ?? usedModel;
+
+        const assistantMsg = res.message;
+        const toolCalls = assistantMsg.tool_calls ?? [];
+
+        if (toolCalls.length === 0) {
+          finalReply = (assistantMsg.content ?? "").trim() || "(done)";
+          break;
+        }
+
+        messages.push(assistantMsg);
+
+        for (const tc of toolCalls) {
+          const execResult = await this.executeToolCall(tc);
+          toolExecutions.push(execResult);
+
+          this.orchestrator.bus.emit({
+            type: "brain.tool_call",
+            timestamp: Date.now(),
+            data: execResult as unknown as Record<string, unknown>,
+          });
+
+          messages.push({
+            role: "tool",
+            tool_call_id: tc.id,
+            name: tc.function.name,
+            content: JSON.stringify(execResult.result),
+          });
+        }
+      }
+
+      // If all tool rounds were consumed without a final prose reply, force one no-tool summary turn.
+      if (!finalReply) {
+        try {
+          messages.push({
+            role: "user",
+            content:
+              "Tool call budget reached for this turn. Do not call any more tools—give the user a concise, clear status report of what you dispatched or inspected.",
+          });
+          const summaryRes = await completer({ messages, tools: [] });
+          finalReply = (summaryRes.message.content ?? "").trim();
+        } catch {
+          // fallback below
+        }
+      }
+
+      if (!finalReply) {
+        finalReply = "已完成工具调度，详细进展见右侧任务面板。";
+      }
+
+      const replyRecord: BrainMessageRecord = {
+        id: `bm_${randomUUID().slice(0, 8)}`,
+        role: "assistant",
+        content: finalReply,
+        toolCalls: toolExecutions.length > 0 ? toolExecutions : undefined,
+        createdAt: Date.now(),
+      };
+      this.orchestrator.ledger.appendBrainMessage(replyRecord);
+      this.orchestrator.bus.emit({
+        type: "brain.message",
+        timestamp: replyRecord.createdAt,
+        data: replyRecord as unknown as Record<string, unknown>,
+      });
+
+      return {
+        reply: finalReply,
+        toolExecutions,
+        model: usedModel,
+      };
+    } finally {
+      this.thinking = false;
+      this.orchestrator.bus.emit({
+        type: "brain.status",
+        timestamp: Date.now(),
+        data: { thinking: false },
+      });
+    }
+  }
+
+  private getCompleter(): BrainChatCompleter {
+    if (this.customCompleter) {
+      return this.customCompleter;
+    }
+    const client = new OpenAiCompatibleClient({
+      baseUrl: this.config.baseUrl,
+      apiKey: this.config.apiKey,
+      model: this.config.model,
+    });
+    return (params) => client.chatCompletion(params);
+  }
+
+  private async executeToolCall(tc: OpenAiToolCall): Promise<BrainToolExecution> {
+    let args: Record<string, unknown> = {};
+    try {
+      args = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
+    } catch {
+      return {
+        tool: tc.function.name,
+        args: {},
+        ok: false,
+        result: { error: `Invalid JSON arguments: ${tc.function.arguments}` },
+      };
+    }
+
+    try {
+      const name = tc.function.name;
+
+      if (name === "create_and_dispatch_task") {
+        const goal = String(args.goal ?? "").trim();
+        const role = (typeof args.role === "string" ? args.role : "implement") as AgentRole;
+        const driverId = typeof args.driverId === "string" && args.driverId ? args.driverId : undefined;
+        const task = await this.orchestrator.createTask({
+          repoPath: this.repoPath,
+          goal,
+          verifyCommand: typeof args.verifyCommand === "string" ? args.verifyCommand : undefined,
+          acceptanceCriteria: Array.isArray(args.acceptanceCriteria)
+            ? args.acceptanceCriteria.map(String)
+            : [],
+        });
+
+        this.launchAsyncWorker(task, { driverId, role });
+
+        return {
+          tool: name,
+          args,
+          ok: true,
+          result: {
+            taskId: task.id,
+            branchName: task.branchName,
+            worktreePath: task.worktreePath,
+            dispatchedAsync: true,
+            driverId: driverId ?? "auto",
+            role,
+          },
+        };
+      }
+
+      if (name === "dispatch_worker") {
+        const taskId = String(args.taskId ?? "");
+        const task = this.orchestrator.ledger.getTask(taskId);
+        if (!task) throw new Error(`Task not found: ${taskId}`);
+        const role = (typeof args.role === "string" ? args.role : "implement") as AgentRole;
+        const driverId = typeof args.driverId === "string" && args.driverId ? args.driverId : undefined;
+        const instruction = String(args.instruction ?? "Continue task.");
+
+        this.launchAsyncWorker(task, { driverId, role, instruction, useDispatch: true });
+
+        return {
+          tool: name,
+          args,
+          ok: true,
+          result: { taskId, dispatchedAsync: true, driverId: driverId ?? "auto", role },
+        };
+      }
+
+      if (name === "handoff_task") {
+        const taskId = String(args.taskId ?? "");
+        const task = this.orchestrator.ledger.getTask(taskId);
+        if (!task) throw new Error(`Task not found: ${taskId}`);
+        const toDriver = typeof args.toDriver === "string" && args.toDriver ? args.toDriver : undefined;
+        const nextStepInstruction =
+          typeof args.nextStepInstruction === "string" ? args.nextStepInstruction : undefined;
+
+        this.launchAsyncHandoff(task, { toDriver, nextStepInstruction });
+
+        return {
+          tool: name,
+          args,
+          ok: true,
+          result: { taskId, handoffStartedAsync: true, toDriver: toDriver ?? "auto" },
+        };
+      }
+
+      if (name === "consult_peer") {
+        const taskId = String(args.taskId ?? "");
+        const question = String(args.question ?? "");
+        const driverId = typeof args.driverId === "string" && args.driverId ? args.driverId : undefined;
+        const record = await this.orchestrator.consult(taskId, {
+          driverId,
+          question,
+          includeDiff: true,
+        });
+        return { tool: name, args, ok: true, result: record };
+      }
+
+      if (name === "verify_task") {
+        const taskId = String(args.taskId ?? "");
+        const command = typeof args.command === "string" && args.command ? args.command : undefined;
+        const result = await this.orchestrator.verify(taskId, command);
+        return {
+          tool: name,
+          args,
+          ok: true,
+          result: {
+            ok: result.ok,
+            exitCode: result.exitCode,
+            command: result.command,
+            stdout: result.stdout.slice(0, 1200),
+            stderr: result.stderr.slice(0, 1200),
+          },
+        };
+      }
+
+      if (name === "escalate_to_human") {
+        const taskId = String(args.taskId ?? "");
+        const entry = this.orchestrator.escalate(taskId, {
+          question: String(args.question ?? "Need human decision"),
+          reason: String(args.reason ?? "brain escalation"),
+          options: Array.isArray(args.options) ? args.options.map(String) : undefined,
+        });
+        return { tool: name, args, ok: true, result: entry };
+      }
+
+      if (name === "inspect_task") {
+        const taskId = String(args.taskId ?? "");
+        const task = this.orchestrator.ledger.getTask(taskId);
+        if (!task) throw new Error(`Task not found: ${taskId}`);
+        this.inspectedTaskTimestamps.set(taskId, Date.now());
+        const snapshot = await this.orchestrator.workspace.captureSnapshot(
+          task.worktreePath,
+          task.branchName,
+        );
+        const lastRunIdx = task.runs.length - 1;
+        return {
+          tool: name,
+          args,
+          ok: true,
+          result: {
+            id: task.id,
+            status: task.status,
+            goal: task.goal,
+            branchName: task.branchName,
+            runs: task.runs.map((r, idx) => ({
+              id: r.id,
+              driver: r.driverId,
+              role: r.role,
+              status: r.status,
+              summaryChars: r.summary?.length ?? 0,
+              summary: r.summary?.slice(0, idx === lastRunIdx ? 5000 : 800),
+              error: r.errorMessage,
+            })),
+            decisions: task.decisions.map((d) => d.summary),
+            deadEnds: task.deadEnds.map((d) => `${d.approach}: ${d.reason}`),
+            handoffs: task.handoffHistory.map((h) => `${h.fromDriver}->${h.toDriver ?? "auto"}(${h.reason})`),
+            consultations: task.consultations.slice(-3),
+            escalations: task.escalations,
+            changedFiles: snapshot.changedFiles,
+            diffStat: snapshot.diffStat,
+            diffExcerpt: snapshot.diffExcerpt.slice(0, 3200),
+          },
+        };
+      }
+
+      if (name === "get_run_output") {
+        const taskId = String(args.taskId ?? "");
+        const task = this.orchestrator.ledger.getTask(taskId);
+        if (!task) throw new Error(`Task not found: ${taskId}`);
+        this.inspectedTaskTimestamps.set(taskId, Date.now());
+        const runId = typeof args.runId === "string" && args.runId ? args.runId : undefined;
+        const run = runId ? task.runs.find((r) => r.id === runId) : task.runs.at(-1);
+        if (!run) throw new Error(`Run not found on task ${taskId}`);
+        return {
+          tool: name,
+          args,
+          ok: true,
+          result: {
+            taskId,
+            runId: run.id,
+            driver: run.driverId,
+            role: run.role,
+            status: run.status,
+            summary: (run.summary ?? "").slice(0, 16_000),
+            error: run.errorMessage,
+          },
+        };
+      }
+
+      if (name === "cancel_task") {
+        const taskId = String(args.taskId ?? "");
+        const reason = typeof args.reason === "string" ? args.reason : "Cancelled by Super Brain";
+        const updated = await this.orchestrator.cancelTask(taskId, reason);
+        this.activeWorkers.delete(taskId);
+        return {
+          tool: name,
+          args,
+          ok: true,
+          result: { taskId: updated.id, status: updated.status, reason },
+        };
+      }
+
+      if (name === "save_repo_memory") {
+        const now = Date.now();
+        const entry = {
+          id: `mem_${randomUUID().slice(0, 8)}`,
+          repoPath: this.repoPath,
+          scope: (args.scope === "global" ? "global" : "repo") as "repo" | "global",
+          key: String(args.key ?? "note"),
+          content: String(args.content ?? ""),
+          tags: [],
+          authorDriver: "kovra-brain",
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.orchestrator.ledger.upsertMemory(entry);
+        return { tool: name, args, ok: true, result: entry };
+      }
+
+      if (name === "clear_driver_cooldown") {
+        const driverId = String(args.driverId ?? "");
+        this.orchestrator.ledger.clearDriverCooldown(driverId);
+        return { tool: name, args, ok: true, result: { cleared: driverId } };
+      }
+
+      return { tool: name, args, ok: false, result: { error: `Unknown tool: ${name}` } };
+    } catch (err) {
+      return {
+        tool: tc.function.name,
+        args,
+        ok: false,
+        result: { error: err instanceof Error ? err.message : String(err) },
+      };
+    }
+  }
+
+  private launchAsyncWorker(
+    task: TaskLedger,
+    opts: { driverId?: string; role: AgentRole; instruction?: string; useDispatch?: boolean },
+  ): void {
+    this.activeWorkers.set(task.id, {
+      taskId: task.id,
+      driverId: opts.driverId,
+      role: opts.role,
+      startedAt: Date.now(),
+      goal: task.goal,
+    });
+
+    const promise = opts.useDispatch
+      ? this.orchestrator.dispatch(task.id, {
+          driverId: opts.driverId,
+          role: opts.role,
+          instruction: opts.instruction,
+        })
+      : this.orchestrator.runTask(task.id, {
+          driverId: opts.driverId,
+          role: opts.role,
+          roleInstruction: opts.instruction,
+        });
+
+    void promise
+      .then((finished) => {
+        this.activeWorkers.delete(task.id);
+        if (finished.status === "CANCELLED") {
+          return;
+        }
+        const lastRun = finished.runs.at(-1);
+        this.enqueueExternalEvent(
+          "worker.completed",
+          `Task ${finished.id} (${finished.goal}) finished with status=${finished.status}, lastDriver=${lastRun?.driverId ?? "?"}, summary="${(lastRun?.summary ?? "").slice(0, 500)}"`,
+          finished.id,
+        );
+      })
+      .catch((err) => {
+        this.activeWorkers.delete(task.id);
+        const latest = this.orchestrator.ledger.getTask(task.id);
+        if (latest?.status === "CANCELLED") {
+          return;
+        }
+        this.enqueueExternalEvent(
+          "worker.failed",
+          `Task ${task.id} (${task.goal}) failed: ${err instanceof Error ? err.message : String(err)}`,
+          task.id,
+        );
+      });
+  }
+
+  private launchAsyncHandoff(
+    task: TaskLedger,
+    opts: { toDriver?: string; nextStepInstruction?: string },
+  ): void {
+    this.activeWorkers.set(task.id, {
+      taskId: task.id,
+      driverId: opts.toDriver,
+      role: "implement",
+      startedAt: Date.now(),
+      goal: task.goal,
+    });
+
+    void this.orchestrator
+      .handoffTask(task.id, {
+        toDriver: opts.toDriver,
+        reason: "MANUAL",
+        nextStepInstruction: opts.nextStepInstruction,
+        resumeImmediately: true,
+      })
+      .then(({ pack, task: finished }) => {
+        this.activeWorkers.delete(task.id);
+        this.enqueueExternalEvent(
+          "handoff.completed",
+          `Task ${finished.id} handoff ${pack.id} (${pack.fromDriver} -> ${finished.runs.at(-1)?.driverId ?? "?"}) completed with status=${finished.status}`,
+        );
+      })
+      .catch((err) => {
+        this.activeWorkers.delete(task.id);
+        this.enqueueExternalEvent(
+          "handoff.failed",
+          `Task ${task.id} handoff failed: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      });
+  }
+
+  private async buildSystemPrompt(): Promise<string> {
+    const drivers = await this.orchestrator.router.probeAll();
+    const tasks = this.orchestrator.ledger.listTasks(12);
+    const memory = this.orchestrator.ledger.listMemory(this.repoPath, 10);
+    const playbook = this.loadPlaybook();
+
+    const driverLines = drivers
+      .map(
+        (d) =>
+          `- ${d.driverId} (${d.protocol}): ${d.inCooldown ? `COOLDOWN (${d.reason})` : d.available ? `READY (${d.version ?? "ok"})` : `UNAVAILABLE (${d.reason ?? ""})`}`,
+      )
+      .join("\n");
+
+    const taskLines =
+      tasks.length === 0
+        ? "(no tasks yet)"
+        : tasks
+            .map(
+              (t) =>
+                `- ${t.id} [${t.status}] branch=${t.branchName} runs=${t.runs.length} handoffs=${t.handoffHistory.length} openEsc=${t.escalations.filter((e) => e.status === "OPEN").length}: ${t.goal}`,
+            )
+            .join("\n");
+
+    const activeLines =
+      this.activeWorkers.size === 0
+        ? "(none running right now)"
+        : [...this.activeWorkers.values()]
+            .map((w) => `- ${w.taskId} driver=${w.driverId ?? "auto"} role=${w.role} goal=${w.goal}`)
+            .join("\n");
+
+    const memLines =
+      memory.length === 0
+        ? "(none)"
+        : memory.map((m) => `- ${m.key}: ${m.content}`).join("\n");
+
+    return `You are **Kovra Super Brain**, an always-on, event-driven Super-Agent orchestrator overseeing a fleet of heterogeneous coding agents (Codex CLI, Claude Code, DeepSeek Harness / dsh).
+
+## Core Operating Principles
+1. **You orchestrate; Workers execute.** Never try to manually write big code blocks in chat when a repository edit is requested—dispatch isolated background Workers (\`create_and_dispatch_task\` / \`dispatch_worker\`) so you stay fast and responsive while multiple Workers run in parallel.
+2. **Exploit heterogeneous strengths & automatic failover.** Watchdog automatically handles 429/quota exhaustion via handoff, and you can proactively \`handoff_task\` or \`consult_peer\` across different engines (e.g. Codex implements, Claude reviews diff, or vice versa).
+3. **Protect human attention.** Solve routine issues autonomously via dispatch/consult/verify. Only call \`escalate_to_human\` for genuine ambiguity, high-risk actions, or model disagreements.
+4. **Respond concisely in the user's language (default Chinese when the user speaks Chinese).** Report what you dispatched, what finished, and what (if anything) needs human approval.
+
+## Current Global World State
+Repository: \`${this.repoPath}\`
+
+### Driver Fleet Status
+${driverLines || "(no drivers)"}
+
+### Currently Running Background Workers
+${activeLines}
+
+### Recent Tasks (Single Source of Truth Ledger)
+${taskLines}
+
+### Shared Long-Term Memory
+${memLines}
+
+${playbook ? `### Playbook (Soft Guidelines)\n${playbook}\n` : ""}`;
+  }
+
+  private loadPlaybook(): string {
+    const p = join(this.orchestrator.config.dataDir, "playbook.md");
+    if (!existsSync(p)) return "";
+    try {
+      return readFileSync(p, "utf8").trim();
+    } catch {
+      return "";
+    }
+  }
+}

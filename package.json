@@ -1,0 +1,29 @@
+{
+  "name": "kovra",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Heterogeneous Super-Agent orchestration and cross-agent handoff system for Codex, Claude Code, DSH, and ACP agents.",
+  "workspaces": [
+    "packages/*"
+  ],
+  "imports": {
+    "#kovra/core": "./packages/core/src/index.ts",
+    "#kovra/worktree": "./packages/worktree/src/index.ts",
+    "#kovra/drivers": "./packages/drivers/src/index.ts",
+    "#kovra/daemon": "./packages/daemon/src/index.ts",
+    "#kovra/cli": "./packages/cli/src/index.ts"
+  },
+  "bin": {
+    "kovra": "./bin/kovra.mjs"
+  },
+  "scripts": {
+    "kovra": "node ./bin/kovra.mjs",
+    "daemon": "node ./bin/kovra.mjs daemon start",
+    "test": "node --test tests/*.test.ts",
+    "typecheck": "tsc -b"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

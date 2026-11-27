@@ -1,0 +1,242 @@
+import { execFile, spawn } from "node:child_process";
+import { existsSync, mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { promisify } from "node:util";
+import type {
+  VerificationResult,
+  WorkspaceAdapter,
+  WorkspaceSnapshot,
+} from "../../core/src/index.ts";
+
+const execFileAsync = promisify(execFile);
+
+export interface GitWorktreeManagerOptions {
+  worktreesRoot?: string;
+  useIsolatedWorktree?: boolean;
+  maxDiffChars?: number;
+}
+
+async function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync("git", args, {
+      cwd,
+      maxBuffer: 8 * 1024 * 1024,
+      windowsHide: true,
+    });
+    return { ok: true, stdout: stdout ?? "", stderr: stderr ?? "" };
+  } catch (err) {
+    const e = err as { stdout?: string; stderr?: string; message?: string };
+    return {
+      ok: false,
+      stdout: e.stdout ?? "",
+      stderr: e.stderr ?? e.message ?? "",
+    };
+  }
+}
+
+export class GitWorktreeManager implements WorkspaceAdapter {
+  private readonly worktreesRoot?: string;
+  private readonly useIsolatedWorktree: boolean;
+  private readonly maxDiffChars: number;
+
+  constructor(options: GitWorktreeManagerOptions = {}) {
+    this.worktreesRoot = options.worktreesRoot;
+    this.useIsolatedWorktree = options.useIsolatedWorktree ?? true;
+    this.maxDiffChars = options.maxDiffChars ?? 6000;
+  }
+
+  async prepareWorktree(
+    repoPath: string,
+    taskId: string,
+    baseBranch?: string,
+  ): Promise<{ worktreePath: string; branchName: string; isGitRepo: boolean }> {
+    const absRepo = resolve(repoPath);
+    const gitCheck = await runGit(absRepo, ["rev-parse", "--is-inside-work-tree"]);
+    const isGitRepo = gitCheck.ok && gitCheck.stdout.trim() === "true";
+
+    if (!isGitRepo) {
+      return {
+        worktreePath: absRepo,
+        branchName: "local-nogit",
+        isGitRepo: false,
+      };
+    }
+
+    const headCheck = await runGit(absRepo, ["rev-parse", "--verify", "HEAD"]);
+    if (!headCheck.ok || !this.useIsolatedWorktree) {
+      const currentBranch = await runGit(absRepo, ["rev-parse", "--abbrev-ref", "HEAD"]);
+      return {
+        worktreePath: absRepo,
+        branchName: currentBranch.ok ? currentBranch.stdout.trim() : "HEAD",
+        isGitRepo: true,
+      };
+    }
+
+    const branchName = `kovra/${taskId}`;
+    const rootDir = this.worktreesRoot ?? join(absRepo, ".kovra", "worktrees");
+    mkdirSync(rootDir, { recursive: true });
+    const worktreePath = join(rootDir, taskId);
+
+    if (existsSync(worktreePath)) {
+      return { worktreePath, branchName, isGitRepo: true };
+    }
+
+    const ref = baseBranch ?? "HEAD";
+    const addResult = await runGit(absRepo, ["worktree", "add", "-b", branchName, worktreePath, ref]);
+    if (!addResult.ok) {
+      // Fallback: if branch already exists, attach without -b.
+      const attachResult = await runGit(absRepo, ["worktree", "add", worktreePath, branchName]);
+      if (!attachResult.ok) {
+        throw new Error(
+          `Failed to create git worktree at ${worktreePath}: ${addResult.stderr || attachResult.stderr}`,
+        );
+      }
+    }
+
+    return { worktreePath, branchName, isGitRepo: true };
+  }
+
+  async captureSnapshot(
+    worktreePath: string,
+    branchName: string,
+    lastVerification?: VerificationResult,
+  ): Promise<WorkspaceSnapshot> {
+    const absPath = resolve(worktreePath);
+    const gitCheck = await runGit(absPath, ["rev-parse", "--is-inside-work-tree"]);
+    const isGitRepo = gitCheck.ok && gitCheck.stdout.trim() === "true";
+
+    if (!isGitRepo) {
+      return {
+        capturedAt: Date.now(),
+        gitCommit: "nogit",
+        branchName,
+        isGitRepo: false,
+        changedFiles: [],
+        untrackedFiles: [],
+        diffStat: "",
+        diffExcerpt: "",
+        lastVerification,
+      };
+    }
+
+    const [headRes, statusRes, statRes, diffRes] = await Promise.all([
+      runGit(absPath, ["rev-parse", "--short", "HEAD"]),
+      runGit(absPath, ["status", "--porcelain"]),
+      runGit(absPath, ["diff", "--stat"]),
+      runGit(absPath, ["diff"]),
+    ]);
+
+    const changedFiles: string[] = [];
+    const untrackedFiles: string[] = [];
+
+    for (const rawLine of statusRes.stdout.split(/\r?\n/)) {
+      if (!rawLine.trim()) continue;
+      const status = rawLine.slice(0, 2);
+      const filePath = rawLine.slice(3).trim();
+      if (status === "??") {
+        untrackedFiles.push(filePath);
+      } else if (filePath) {
+        changedFiles.push(filePath);
+      }
+    }
+
+    const rawDiff = diffRes.stdout;
+    const diffExcerpt =
+      rawDiff.length > this.maxDiffChars
+        ? `${rawDiff.slice(0, this.maxDiffChars)}\n... (truncated ${rawDiff.length - this.maxDiffChars} chars)`
+        : rawDiff;
+
+    return {
+      capturedAt: Date.now(),
+      gitCommit: headRes.ok ? headRes.stdout.trim() : "unborn",
+      branchName,
+      isGitRepo: true,
+      changedFiles,
+      untrackedFiles,
+      diffStat: statRes.stdout.trim(),
+      diffExcerpt,
+      lastVerification,
+    };
+  }
+
+  async runVerification(
+    worktreePath: string,
+    command: string,
+    timeoutMs = 120_000,
+  ): Promise<VerificationResult> {
+    const startedAt = Date.now();
+    return new Promise<VerificationResult>((resolvePromise) => {
+      const child = spawn(command, {
+        cwd: worktreePath,
+        shell: true,
+        windowsHide: true,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+
+      let stdout = "";
+      let stderr = "";
+      let finished = false;
+
+      const timer = setTimeout(() => {
+        if (!finished) {
+          finished = true;
+          child.kill("SIGTERM");
+          resolvePromise({
+            command,
+            ok: false,
+            exitCode: 124,
+            durationMs: Date.now() - startedAt,
+            stdout,
+            stderr: `${stderr}\nVerification timed out after ${timeoutMs}ms`.trim(),
+            ranAt: Date.now(),
+          });
+        }
+      }, timeoutMs);
+
+      child.stdout?.on("data", (chunk: Buffer) => {
+        stdout += chunk.toString("utf8");
+      });
+      child.stderr?.on("data", (chunk: Buffer) => {
+        stderr += chunk.toString("utf8");
+      });
+
+      child.on("error", (err) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolvePromise({
+          command,
+          ok: false,
+          exitCode: 1,
+          durationMs: Date.now() - startedAt,
+          stdout,
+          stderr: err.message,
+          ranAt: Date.now(),
+        });
+      });
+
+      child.on("close", (code) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        const exitCode = code ?? 1;
+        resolvePromise({
+          command,
+          ok: exitCode === 0,
+          exitCode,
+          durationMs: Date.now() - startedAt,
+          stdout,
+          stderr,
+          ranAt: Date.now(),
+        });
+      });
+    });
+  }
+
+  async removeWorktree(repoPath: string, worktreePath: string): Promise<void> {
+    const absRepo = resolve(repoPath);
+    const absWt = resolve(worktreePath);
+    if (absRepo === absWt) return;
+    await runGit(absRepo, ["worktree", "remove", "--force", absWt]);
+  }
+}

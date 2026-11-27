@@ -1,0 +1,393 @@
+export type TaskStatus =
+  | "PENDING"
+  | "RUNNING"
+  | "HANDING_OFF"
+  | "WAITING_APPROVAL"
+  | "VERIFYING"
+  | "READY_FOR_HUMAN"
+  | "DONE"
+  | "CANCELLED"
+  | "FAILED";
+
+export type RunStatus =
+  | "RUNNING"
+  | "COMPLETED"
+  | "INTERRUPTED"
+  | "FAILED_QUOTA"
+  | "FAILED_STALL"
+  | "FAILED_LOOP"
+  | "FAILED_ERROR";
+
+export type HandoffReason =
+  | "QUOTA_EXHAUSTED"
+  | "RATE_LIMITED"
+  | "LOOP_STUCK"
+  | "STALL_TIMEOUT"
+  | "STAGE_TRANSITION"
+  | "REVIEW_FEEDBACK"
+  | "MANUAL"
+  | "ERROR_RECOVERY";
+
+export type AgentRole =
+  | "architect"
+  | "implement"
+  | "review"
+  | "fix"
+  | "verify"
+  | "research";
+
+export type PermissionMode =
+  | "read-only"
+  | "workspace-write"
+  | "full-auto";
+
+export type RoutingStrategy =
+  | "priority"
+  | "cost-first"
+  | "quality-first"
+  | "quota-balanced";
+
+export interface RoutingPolicy {
+  strategy: RoutingStrategy;
+  preferredOrder: string[];
+  roleBindings?: Partial<Record<AgentRole, string>>;
+  maxFailovers?: number;
+  defaultCooldownSec?: number;
+}
+
+export interface TaskBudget {
+  maxCostUsd?: number;
+  maxTurns?: number;
+  spentCostUsd: number;
+  spentTurns: number;
+}
+
+export interface TaskDecision {
+  id: string;
+  taskId: string;
+  runId?: string;
+  authorDriver: string;
+  summary: string;
+  createdAt: number;
+}
+
+export interface DeadEndEntry {
+  id: string;
+  taskId: string;
+  runId?: string;
+  driver: string;
+  approach: string;
+  reason: string;
+  createdAt: number;
+}
+
+export interface WorkspaceSnapshot {
+  capturedAt: number;
+  gitCommit: string;
+  branchName: string;
+  isGitRepo: boolean;
+  changedFiles: string[];
+  untrackedFiles: string[];
+  diffStat: string;
+  diffExcerpt: string;
+  lastVerification?: VerificationResult;
+}
+
+export interface VerificationResult {
+  command: string;
+  ok: boolean;
+  exitCode: number;
+  durationMs: number;
+  stdout: string;
+  stderr: string;
+  ranAt: number;
+}
+
+export interface HandoffPack {
+  id: string;
+  taskId: string;
+  fromDriver: string;
+  toDriver?: string;
+  reason: HandoffReason;
+  createdAt: number;
+  goal: string;
+  acceptanceCriteria: string[];
+  completedItems: string[];
+  keyDecisions: string[];
+  deadEnds: Array<{ approach: string; reason: string; driver: string }>;
+  recentActivity: string[];
+  repoMemory: string[];
+  workspaceSnapshot: WorkspaceSnapshot;
+  nextStepInstruction: string;
+}
+
+export interface RunUsage {
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number;
+}
+
+export interface RunRecord {
+  id: string;
+  taskId: string;
+  driverId: string;
+  role: AgentRole;
+  status: RunStatus;
+  startedAt: number;
+  endedAt?: number;
+  summary?: string;
+  errorMessage?: string;
+  usage: RunUsage;
+  handoffInId?: string;
+}
+
+export interface EscalationEntry {
+  id: string;
+  taskId: string;
+  question: string;
+  reason: string;
+  options?: string[];
+  status: "OPEN" | "RESOLVED";
+  answer?: string;
+  createdAt: number;
+  resolvedAt?: number;
+}
+
+export interface ConsultationRecord {
+  id: string;
+  taskId: string;
+  driverId: string;
+  question: string;
+  answer: string;
+  createdAt: number;
+}
+
+export interface TaskLedger {
+  id: string;
+  repoPath: string;
+  worktreePath: string;
+  branchName: string;
+  goal: string;
+  acceptanceCriteria: string[];
+  verifyCommand?: string;
+  status: TaskStatus;
+  activeRunId?: string;
+  activeDriverId?: string;
+  routingPolicy: RoutingPolicy;
+  budget: TaskBudget;
+  decisions: TaskDecision[];
+  deadEnds: DeadEndEntry[];
+  handoffHistory: HandoffPack[];
+  runs: RunRecord[];
+  escalations: EscalationEntry[];
+  consultations: ConsultationRecord[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface MemoryEntry {
+  id: string;
+  repoPath: string;
+  scope: "repo" | "global";
+  key: string;
+  content: string;
+  tags: string[];
+  authorDriver: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DriverCooldown {
+  driverId: string;
+  reason: string;
+  untilTs: number;
+  updatedAt: number;
+}
+
+export interface DriverProfile {
+  id: string;
+  displayName: string;
+  protocol: "acp" | "headless-json" | "direct-api" | "mock";
+  costTier: 1 | 2 | 3; // 1 = cheapest, 3 = premium
+  qualityTier: 1 | 2 | 3; // 3 = strongest reasoning/coding
+  strengths: AgentRole[];
+  command?: string;
+}
+
+export interface DriverHealth {
+  driverId: string;
+  available: boolean;
+  protocol: DriverProfile["protocol"];
+  version?: string;
+  binaryPath?: string;
+  inCooldown?: boolean;
+  cooldownUntil?: number;
+  reason?: string;
+}
+
+export interface WorkerRunInput {
+  runId: string;
+  taskId: string;
+  worktreePath: string;
+  prompt: string;
+  role: AgentRole;
+  permissionMode: PermissionMode;
+  model?: string;
+  maxBudgetUsd?: number;
+  signal: AbortSignal;
+}
+
+export type PermissionRisk = "low" | "medium" | "high";
+
+export type NormalizedAgentEvent =
+  | { type: "session_started"; externalSessionId?: string; model?: string }
+  | { type: "thinking"; text: string }
+  | { type: "message"; text: string; final?: boolean }
+  | { type: "tool_call"; tool: string; args?: unknown }
+  | { type: "tool_result"; tool: string; ok: boolean; outputSnippet: string }
+  | { type: "permission_request"; requestId: string; action: string; risk: PermissionRisk }
+  | { type: "quota_error"; retryAfterSec?: number; rawMessage: string }
+  | { type: "usage"; inputTokens: number; outputTokens: number; costUsd?: number }
+  | { type: "completed"; summary: string }
+  | { type: "error"; fatal: boolean; message: string };
+
+export interface AgentDriver {
+  readonly profile: DriverProfile;
+  probeHealth(): Promise<DriverHealth>;
+  startRun(input: WorkerRunInput): AsyncIterable<NormalizedAgentEvent>;
+  respondPermission?(runId: string, requestId: string, allow: boolean): Promise<void>;
+  interrupt?(runId: string): Promise<void>;
+}
+
+export interface WorkspaceAdapter {
+  prepareWorktree(repoPath: string, taskId: string, baseBranch?: string): Promise<{
+    worktreePath: string;
+    branchName: string;
+    isGitRepo: boolean;
+  }>;
+  captureSnapshot(
+    worktreePath: string,
+    branchName: string,
+    lastVerification?: VerificationResult,
+  ): Promise<WorkspaceSnapshot>;
+  runVerification(worktreePath: string, command: string, timeoutMs?: number): Promise<VerificationResult>;
+  removeWorktree(repoPath: string, worktreePath: string): Promise<void>;
+}
+
+export interface StoredEvent {
+  seq: number;
+  taskId: string;
+  runId?: string;
+  driverId?: string;
+  eventType: string;
+  payload: unknown;
+  createdAt: number;
+}
+
+export interface KovraSystemEvent {
+  type:
+    | "task.created"
+    | "task.status_changed"
+    | "task.cancelled"
+    | "task.recovered"
+    | "run.started"
+    | "run.event"
+    | "run.finished"
+    | "handoff.compiled"
+    | "handoff.triggered"
+    | "consult.completed"
+    | "escalation.opened"
+    | "escalation.resolved"
+    | "router.decision"
+    | "brain.status"
+    | "brain.message"
+    | "brain.tool_call"
+    | "brain.error"
+    | "driver.cooldown"
+    | "verification.completed"
+    | "watchdog.alert";
+  taskId?: string;
+  runId?: string;
+  driverId?: string;
+  timestamp: number;
+  data: Record<string, unknown>;
+}
+
+export interface BrainConfig {
+  enabled: boolean;
+  baseUrl: string;
+  apiKey: string;
+  model: string;
+  autoCompactThreshold?: number;
+  eventBatchWindowMs?: number;
+}
+
+export interface BrainMessageRecord {
+  id: string;
+  role: "user" | "assistant" | "system_event";
+  content: string;
+  toolCalls?: unknown[];
+  createdAt: number;
+}
+
+export type RouterAction =
+  | {
+      action: "dispatch";
+      driverId?: string;
+      role?: AgentRole;
+      instruction: string;
+      reason: string;
+    }
+  | {
+      action: "handoff";
+      toDriver?: string;
+      instruction: string;
+      reason: string;
+    }
+  | {
+      action: "consult";
+      driverId?: string;
+      question: string;
+      reason: string;
+    }
+  | {
+      action: "verify";
+      command?: string;
+      reason: string;
+    }
+  | {
+      action: "escalate";
+      question: string;
+      options?: string[];
+      reason: string;
+    }
+  | {
+      action: "finish";
+      summary: string;
+      reason: string;
+    };
+
+export interface WorkflowStageSpec {
+  name: string;
+  role: AgentRole;
+  driverId?: string;
+  excludeDrivers?: string[];
+  permissionMode?: PermissionMode;
+  promptTemplate?: string;
+  runVerificationAfter?: boolean;
+}
+
+export interface WatchdogConfig {
+  stallTimeoutMs: number;
+  loopThreshold: number;
+  defaultCooldownSec: number;
+}
+
+export interface KovraConfig {
+  dataDir: string;
+  defaultRoutingPolicy: RoutingPolicy;
+  watchdog: WatchdogConfig;
+  permissionMode: PermissionMode;
+  autoVerify: boolean;
+  brain: BrainConfig;
+}

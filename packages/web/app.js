@@ -1,0 +1,464 @@
+const state = {
+  brainConfig: null,
+  messages: [],
+  drivers: [],
+  tasks: [],
+  activeWorkers: [],
+};
+
+const els = {
+  repoPath: document.getElementById("repoPath"),
+  sseStatus: document.getElementById("sseStatus"),
+  brainModelLabel: document.getElementById("brainModelLabel"),
+  brainDot: document.getElementById("brainDot"),
+  chatFeed: document.getElementById("chatFeed"),
+  thinkingBar: document.getElementById("thinkingBar"),
+  chatForm: document.getElementById("chatForm"),
+  chatInput: document.getElementById("chatInput"),
+  btnSend: document.getElementById("btnSend"),
+  driverGrid: document.getElementById("driverGrid"),
+  activeWorkersBadge: document.getElementById("activeWorkersBadge"),
+  btnStopAll: document.getElementById("btnStopAll"),
+  taskCount: document.getElementById("taskCount"),
+  taskList: document.getElementById("taskList"),
+  eventLog: document.getElementById("eventLog"),
+  settingsModal: document.getElementById("settingsModal"),
+  cfgBaseUrl: document.getElementById("cfgBaseUrl"),
+  cfgApiKey: document.getElementById("cfgApiKey"),
+  cfgModel: document.getElementById("cfgModel"),
+  cfgHint: document.getElementById("cfgHint"),
+  modelSuggestions: document.getElementById("modelSuggestions"),
+  inspectModal: document.getElementById("inspectModal"),
+  inspectTitle: document.getElementById("inspectTitle"),
+  inspectBody: document.getElementById("inspectBody"),
+};
+
+function esc(str) {
+  return String(str ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
+
+function fmtTime(ts) {
+  return new Date(ts).toLocaleTimeString();
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(path, {
+    headers: { "Content-Type": "application/json" },
+    ...opts,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return data;
+}
+
+async function refreshAll() {
+  try {
+    const [brainRes, drvRes, taskRes] = await Promise.all([
+      api("/brain/state"),
+      api("/drivers"),
+      api("/tasks"),
+    ]);
+    state.brainConfig = brainRes.config;
+    state.messages = brainRes.messages || [];
+    state.drivers = drvRes.drivers || [];
+    state.tasks = taskRes.tasks || [];
+    state.activeWorkers = taskRes.activeWorkers || brainRes.activeWorkers || [];
+
+    els.repoPath.textContent = brainRes.repoPath || "";
+    renderBrainHeader();
+    renderChat();
+    renderDrivers();
+    renderTasks();
+  } catch (err) {
+    appendEventLog(`[ui.error] ${err.message}`);
+  }
+}
+
+function renderBrainHeader() {
+  const cfg = state.brainConfig;
+  if (!cfg) return;
+  const ready = cfg.enabled && cfg.hasApiKey && cfg.model;
+  els.brainDot.classList.toggle("off", !ready);
+  els.brainModelLabel.textContent = ready ? `Brain: ${cfg.model}` : "配置 Brain API";
+  els.thinkingBar.classList.toggle("hidden", !cfg.thinking);
+}
+
+function renderChat() {
+  if (state.messages.length === 0) {
+    els.chatFeed.innerHTML = `<div class="msg msg-assistant">
+      <div class="msg-meta"><span>Kovra Super Brain</span></div>
+      你好！我是 <strong>Kovra 超级大脑</strong>。你只需告诉我高层目标，我会在后台异步调度 Codex / Claude Code / DSH 在隔离 Worktree 中并行执行、自动容灾接力、跨模型互审，并在关键节点向你汇报。
+    </div>`;
+    return;
+  }
+
+  els.chatFeed.innerHTML = state.messages
+    .map((m) => {
+      const cls =
+        m.role === "user" ? "msg-user" : m.role === "system_event" ? "msg-event" : "msg-assistant";
+      const label =
+        m.role === "user" ? "你" : m.role === "system_event" ? "后台事件唤醒" : "Super Brain";
+      const chips =
+        Array.isArray(m.toolCalls) && m.toolCalls.length > 0
+          ? `<div class="tool-chips">${m.toolCalls
+              .map(
+                (t) =>
+                  `<span class="tool-chip ${t.ok ? "" : "fail"}">${t.ok ? "⚡" : "✕"} ${esc(t.tool)}</span>`,
+              )
+              .join("")}</div>`
+          : "";
+      return `<div class="msg ${cls}">
+        <div class="msg-meta"><span>${label}</span><span>${fmtTime(m.createdAt)}</span></div>
+        ${chips}
+        <div>${esc(m.content)}</div>
+      </div>`;
+    })
+    .join("");
+
+  els.chatFeed.scrollTop = els.chatFeed.scrollHeight;
+}
+
+function renderDrivers() {
+  const runningTasksCount = state.tasks.filter(
+    (t) => t.status === "RUNNING" || t.status === "VERIFYING" || t.status === "HANDING_OFF",
+  ).length;
+  const activeCount = Math.max(state.activeWorkers.length, runningTasksCount);
+  els.activeWorkersBadge.textContent = `${activeCount} 个后台 Worker 运行中`;
+  els.btnStopAll.classList.toggle("hidden", activeCount === 0);
+  if (state.drivers.length === 0) {
+    els.driverGrid.innerHTML = `<div class="muted">未注册任何驱动</div>`;
+    return;
+  }
+  els.driverGrid.innerHTML = state.drivers
+    .map((d) => {
+      const pillClass = d.inCooldown ? "pill-warn" : d.available ? "pill-ok" : "pill-err";
+      const statusText = d.inCooldown ? "COOLDOWN" : d.available ? "READY" : "UNAVAILABLE";
+      const clearBtn = d.inCooldown
+        ? `<button class="btn btn-xs" onclick="window.clearCooldown('${esc(d.driverId)}')">解除冷却</button>`
+        : "";
+      return `<div class="driver-item">
+        <div class="driver-top">
+          <span class="driver-name">${esc(d.driverId)}</span>
+          <span class="pill ${pillClass}">${statusText}</span>
+        </div>
+        <div class="muted">${esc(d.protocol)} · ${esc(d.version || d.reason || "")}</div>
+        ${clearBtn}
+      </div>`;
+    })
+    .join("");
+}
+
+function renderTasks() {
+  els.taskCount.textContent = `${state.tasks.length} 个任务`;
+  if (state.tasks.length === 0) {
+    els.taskList.innerHTML = `<div class="muted">暂无任务。可以直接在左侧向超级大脑下发目标。</div>`;
+    return;
+  }
+
+  els.taskList.innerHTML = state.tasks
+    .map((t) => {
+      const isActive =
+        t.status === "RUNNING" || t.status === "VERIFYING" || t.status === "HANDING_OFF";
+      const pillClass =
+        t.status === "READY_FOR_HUMAN" || t.status === "DONE"
+          ? "pill-ok"
+          : t.status === "FAILED" || t.status === "CANCELLED"
+            ? "pill-err"
+            : isActive
+              ? "pill-info"
+              : "pill-warn";
+
+      const runChain = (t.runs || []).map((r) => `${r.driverId}:${r.status}`).join(" → ") || "尚未运行";
+      const openEsc = (t.escalations || []).find((e) => e.status === "OPEN");
+      const escHtml = openEsc
+        ? `<div class="escalation-box">
+            <div class="esc-title">需要你拍板：${esc(openEsc.question)}</div>
+            <div class="task-actions">
+              ${(openEsc.options || [])
+                .map(
+                  (opt) =>
+                    `<button class="btn btn-xs btn-primary" onclick="window.answerEscalation('${esc(t.id)}','${esc(openEsc.id)}',${JSON.stringify(opt).replaceAll('"', "&quot;")})">${esc(opt)}</button>`,
+                )
+                .join("")}
+            </div>
+            <div class="escalation-input">
+              <input id="esc-input-${esc(t.id)}" placeholder="或输入你的决定并恢复执行..." />
+              <button class="btn btn-xs btn-primary" onclick="window.submitCustomEscalation('${esc(t.id)}','${esc(openEsc.id)}')">提交</button>
+            </div>
+          </div>`
+        : "";
+
+      return `<div class="task-item">
+        <div class="task-head">
+          <span class="task-id">${esc(t.id)}</span>
+          <span class="pill ${pillClass}">${esc(t.status)}</span>
+        </div>
+        <div class="task-goal">${esc(t.goal)}</div>
+        <div class="task-meta">
+          <span>branch: ${esc(t.branchName)}</span>
+          <span>runs: ${esc(runChain)}</span>
+          <span>handoffs: ${(t.handoffHistory || []).length}</span>
+          <span>consults: ${(t.consultations || []).length}</span>
+        </div>
+        ${escHtml}
+        <div class="task-actions">
+          ${isActive ? `<button class="btn btn-xs btn-danger" onclick="window.cancelTask('${esc(t.id)}')">■ 停止任务</button>` : ""}
+          <button class="btn btn-xs" onclick="window.inspectTask('${esc(t.id)}')">查看详情 / Diff</button>
+          <button class="btn btn-xs" onclick="window.triggerHandoff('${esc(t.id)}')">手动接力</button>
+          <button class="btn btn-xs" onclick="window.triggerConsult('${esc(t.id)}')">跨模型咨询</button>
+          ${t.verifyCommand ? `<button class="btn btn-xs" onclick="window.triggerVerify('${esc(t.id)}')">运行验证</button>` : ""}
+        </div>
+      </div>`;
+    })
+    .join("");
+}
+
+function appendEventLog(line) {
+  const prev = els.eventLog.textContent;
+  const lines = prev ? prev.split("\n").slice(0, 120) : [];
+  lines.unshift(`${new Date().toLocaleTimeString()} ${line}`);
+  els.eventLog.textContent = lines.join("\n");
+}
+
+// === Global interactive actions ===
+window.clearCooldown = async (driverId) => {
+  await api(`/drivers/${encodeURIComponent(driverId)}/clear-cooldown`, { method: "POST" });
+  await refreshAll();
+};
+
+window.cancelTask = async (taskId) => {
+  if (!confirm(`确定立即停止任务 ${taskId} 吗？`)) return;
+  await api(`/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    method: "POST",
+    body: JSON.stringify({ reason: "Stopped from Web Mission Control" }),
+  });
+  appendEventLog(`[task.cancelled] task=${taskId}`);
+  await refreshAll();
+};
+
+window.answerEscalation = async (taskId, escalationId, answer) => {
+  await api(`/tasks/${encodeURIComponent(taskId)}/escalations/resolve`, {
+    method: "POST",
+    body: JSON.stringify({ escalationId, answer, notifyBrain: true }),
+  });
+  await refreshAll();
+};
+
+window.submitCustomEscalation = async (taskId, escalationId) => {
+  const input = document.getElementById(`esc-input-${taskId}`);
+  const val = input?.value?.trim();
+  if (!val) return;
+  await window.answerEscalation(taskId, escalationId, val);
+};
+
+window.triggerHandoff = async (taskId) => {
+  const toDriver = prompt("接力目标驱动（留空自动选择备用，或输入 codex / claude-code / dsh）：", "");
+  if (toDriver === null) return;
+  const note = prompt("给接任 Agent 的补充交班说明（可留空）：", "") ?? "";
+  await api(`/tasks/${encodeURIComponent(taskId)}/handoff`, {
+    method: "POST",
+    body: JSON.stringify({ toDriver: toDriver.trim() || undefined, nextStepInstruction: note.trim() || undefined, async: true }),
+  });
+  appendEventLog(`[handoff.requested] task=${taskId} -> ${toDriver || "auto"}`);
+  await refreshAll();
+};
+
+window.triggerConsult = async (taskId) => {
+  const question = prompt("向异构 Peer 模型咨询什么问题？", "审查当前 diff 的边界条件、并发安全与潜在 Bug");
+  if (!question || !question.trim()) return;
+  appendEventLog(`[consult.started] task=${taskId}`);
+  const res = await api(`/tasks/${encodeURIComponent(taskId)}/consult`, {
+    method: "POST",
+    body: JSON.stringify({ question: question.trim() }),
+  });
+  alert(`[${res.consultation.driverId} 咨询回复]\n\n${res.consultation.answer}`);
+  await refreshAll();
+};
+
+window.triggerVerify = async (taskId) => {
+  appendEventLog(`[verify.started] task=${taskId}`);
+  const res = await api(`/tasks/${encodeURIComponent(taskId)}/verify`, { method: "POST", body: "{}" });
+  alert(`Verify ${res.result.ok ? "PASS" : "FAIL"} (exit ${res.result.exitCode})\n\n${res.result.stdout}\n${res.result.stderr}`);
+  await refreshAll();
+};
+
+window.inspectTask = async (taskId) => {
+  els.inspectTitle.textContent = `任务详情 & Live Diff — ${taskId}`;
+  els.inspectBody.innerHTML = `<div class="muted">加载中...</div>`;
+  els.inspectModal.classList.remove("hidden");
+  try {
+    const [{ task }, { snapshot }] = await Promise.all([
+      api(`/tasks/${encodeURIComponent(taskId)}`),
+      api(`/tasks/${encodeURIComponent(taskId)}/diff`),
+    ]);
+    const diffHtml = (snapshot.diffExcerpt || "(当前工作区无未提交 diff)")
+      .split("\n")
+      .map((line) => {
+        if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-add">${esc(line)}</span>`;
+        if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-del">${esc(line)}</span>`;
+        if (line.startsWith("@@") || line.startsWith("diff ")) return `<span class="diff-hdr">${esc(line)}</span>`;
+        return esc(line);
+      })
+      .join("\n");
+
+    els.inspectBody.innerHTML = `
+      <div><strong>目标：</strong>${esc(task.goal)}</div>
+      <div class="muted">Worktree: ${esc(task.worktreePath)} | Branch: ${esc(task.branchName)} | Commit: ${esc(snapshot.gitCommit)}</div>
+      <div><strong>关键决策 (${task.decisions.length})：</strong>${task.decisions.map((d) => `<div class="muted">- [${esc(d.authorDriver)}] ${esc(d.summary)}</div>`).join("") || '<span class="muted">无</span>'}</div>
+      <div><strong>踩坑黑名单 (${task.deadEnds.length})：</strong>${task.deadEnds.map((d) => `<div class="muted">- [${esc(d.driver)}] ${esc(d.approach)}: ${esc(d.reason)}</div>`).join("") || '<span class="muted">无</span>'}</div>
+      <div><strong>跨模型咨询 (${task.consultations.length})：</strong>${task.consultations.map((c) => `<div class="muted">- [${esc(c.driverId)}] ${esc(c.question)} => ${esc(c.answer.slice(0, 260))}</div>`).join("") || '<span class="muted">无</span>'}</div>
+      <div><strong>Live Git Diff：</strong><pre class="diff-pre">${diffHtml}</pre></div>
+    `;
+  } catch (err) {
+    els.inspectBody.innerHTML = `<div class="pill pill-err">${esc(err.message)}</div>`;
+  }
+};
+
+// === Chat & Settings bindings ===
+async function sendChat(text) {
+  const msg = text.trim();
+  if (!msg) return;
+  els.chatInput.value = "";
+  els.btnSend.disabled = true;
+  els.thinkingBar.classList.remove("hidden");
+  try {
+    await api("/brain/chat", { method: "POST", body: JSON.stringify({ message: msg }) });
+    await refreshAll();
+  } catch (err) {
+    appendEventLog(`[brain.error] ${err.message}`);
+    alert(`超级大脑调用失败：${err.message}`);
+  } finally {
+    els.btnSend.disabled = false;
+    els.thinkingBar.classList.add("hidden");
+  }
+}
+
+els.chatForm.addEventListener("submit", (e) => {
+  e.preventDefault();
+  void sendChat(els.chatInput.value);
+});
+
+els.chatInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    void sendChat(els.chatInput.value);
+  }
+});
+
+document.querySelectorAll(".chip[data-prompt]").forEach((btn) => {
+  btn.addEventListener("click", () => void sendChat(btn.getAttribute("data-prompt") || ""));
+});
+
+document.getElementById("btnRefresh").addEventListener("click", () => void refreshAll());
+els.btnStopAll.addEventListener("click", async () => {
+  if (!confirm("确定立即急停所有运行中的后台 Worker 吗？")) return;
+  const res = await api("/tasks/cancel-all", { method: "POST", body: "{}" });
+  appendEventLog(`[cancel-all] stopped: ${(res.cancelledIds || []).join(", ")}`);
+  await refreshAll();
+});
+document.getElementById("btnClearEvents").addEventListener("click", () => {
+  els.eventLog.textContent = "";
+});
+document.getElementById("btnResetBrain").addEventListener("click", async () => {
+  if (!confirm("确定清空超级大脑当前对话历史？（任务账本和长期记忆会保留）")) return;
+  await api("/brain/reset", { method: "POST" });
+  await refreshAll();
+});
+
+document.getElementById("btnBrainSettings").addEventListener("click", () => {
+  const cfg = state.brainConfig || {};
+  els.cfgBaseUrl.value = cfg.baseUrl || "";
+  els.cfgApiKey.value = "";
+  els.cfgModel.value = cfg.model || "";
+  els.cfgHint.textContent = cfg.hasApiKey ? "当前已保存 API Key（修改其他字段可留空）。" : "尚未设置 API Key。";
+  els.settingsModal.classList.remove("hidden");
+});
+
+document.getElementById("btnFetchModels").addEventListener("click", async () => {
+  els.cfgHint.textContent = "正在拉取模型列表...";
+  try {
+    const res = await api("/brain/models", {
+      method: "POST",
+      body: JSON.stringify({ baseUrl: els.cfgBaseUrl.value.trim(), apiKey: els.cfgApiKey.value.trim() }),
+    });
+    els.modelSuggestions.innerHTML = (res.models || [])
+      .map((id) => `<option value="${esc(id)}"></option>`)
+      .join("");
+    els.cfgHint.textContent = `已拉取 ${(res.models || []).length} 个可用模型，请在上方输入框选择。`;
+  } catch (err) {
+    els.cfgHint.textContent = `拉取失败：${err.message}`;
+  }
+});
+
+document.getElementById("btnSaveSettings").addEventListener("click", async () => {
+  try {
+    await api("/brain/config", {
+      method: "POST",
+      body: JSON.stringify({
+        baseUrl: els.cfgBaseUrl.value.trim(),
+        apiKey: els.cfgApiKey.value.trim(),
+        model: els.cfgModel.value.trim(),
+        enabled: true,
+      }),
+    });
+    els.settingsModal.classList.add("hidden");
+    await refreshAll();
+  } catch (err) {
+    els.cfgHint.textContent = `保存失败：${err.message}`;
+  }
+});
+
+document.querySelectorAll("[data-close-modal]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const id = btn.getAttribute("data-close-modal");
+    document.getElementById(id)?.classList.add("hidden");
+  });
+});
+
+// === SSE real-time subscriptions ===
+function connectSse() {
+  const es = new EventSource("/events/stream");
+  es.onopen = () => {
+    els.sseStatus.textContent = "SSE 实时在线";
+    els.sseStatus.className = "pill pill-ok";
+  };
+  es.onerror = () => {
+    els.sseStatus.textContent = "SSE 重连中...";
+    els.sseStatus.className = "pill pill-warn";
+  };
+  const types = [
+    "brain.status",
+    "brain.message",
+    "brain.tool_call",
+    "brain.error",
+    "task.created",
+    "task.status_changed",
+    "task.cancelled",
+    "task.recovered",
+    "run.started",
+    "run.finished",
+    "handoff.triggered",
+    "handoff.compiled",
+    "consult.completed",
+    "escalation.opened",
+    "escalation.resolved",
+    "driver.cooldown",
+    "watchdog.alert",
+    "verification.completed",
+  ];
+  for (const type of types) {
+    es.addEventListener(type, (e) => {
+      appendEventLog(`[${type}] ${e.data.slice(0, 260)}`);
+      void refreshAll();
+    });
+  }
+}
+
+void refreshAll();
+connectSse();
+setInterval(() => void refreshAll(), 6000);

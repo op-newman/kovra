@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Kovra — Super-Agent Mission Control</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo-dot"></div>
+      <div>
+        <div class="brand-title">KOVRA <span class="brand-tag">SUPER BRAIN</span></div>
+        <div class="brand-sub" id="repoPath">Loading workspace...</div>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span class="pill" id="sseStatus">SSE 连接中</span>
+      <button class="btn btn-ghost" id="btnBrainSettings">
+        <span class="dot-brain" id="brainDot"></span>
+        <span id="brainModelLabel">Brain 未配置</span>
+      </button>
+      <button class="btn btn-ghost" id="btnRefresh">刷新</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- Left Column: Persistent Super Brain Chat -->
+    <section class="pane pane-brain">
+      <div class="pane-header">
+        <div>
+          <h2>超级大脑 (Super Brain)</h2>
+          <p class="muted">常驻全局编排核 · 异步派活 · 跨引擎调度</p>
+        </div>
+        <button class="btn btn-xs btn-ghost" id="btnResetBrain" title="清空大脑当前对话记忆">清空记忆</button>
+      </div>
+
+      <div class="chat-feed" id="chatFeed"></div>
+
+      <div class="thinking-bar hidden" id="thinkingBar">
+        <span class="spinner"></span> 超级大脑正在思考与调度...
+      </div>
+
+      <div class="quick-prompts">
+        <button class="chip" data-prompt="汇报当前所有驱动引擎的健康状态、冷却状态和最近任务进度。">态势汇报</button>
+        <button class="chip" data-prompt="帮我新建一个只读调研任务，派给当前最健康的引擎，分析这个仓库的目录结构和核心模块。">派发调研任务</button>
+        <button class="chip" data-prompt="检查当前是否有需要我审批或需要跨模型 Review 的任务。">检查待办审批</button>
+      </div>
+
+      <form class="chat-composer" id="chatForm">
+        <textarea
+          id="chatInput"
+          rows="2"
+          placeholder="直接告诉超级大脑你的目标（例如：同时修 A 和 B，写完让另一个模型 Review diff）... Enter 发送，Shift+Enter 换行"
+        ></textarea>
+        <button type="submit" class="btn btn-primary" id="btnSend">发送</button>
+      </form>
+    </section>
+
+    <!-- Right Column: Driver Fleet, Parallel Tasks, Event Timeline -->
+    <section class="pane pane-fleet">
+      <div class="subcard">
+        <div class="subcard-header">
+          <h3>异构执行引擎池 (Agent Fleet)</h3>
+          <div style="display:flex;align-items:center;gap:8px">
+            <span class="muted" id="activeWorkersBadge">0 个后台 Worker 运行中</span>
+            <button class="btn btn-xs btn-danger hidden" id="btnStopAll">全部急停</button>
+          </div>
+        </div>
+        <div class="driver-grid" id="driverGrid">Loading drivers...</div>
+      </div>
+
+      <div class="subcard tasks-card">
+        <div class="subcard-header">
+          <h3>任务账本与并行工作区 (Task Ledger)</h3>
+          <span class="muted" id="taskCount">0 个任务</span>
+        </div>
+        <div class="task-list" id="taskList">暂无任务。可以直接在左侧对超级大脑下发目标。</div>
+      </div>
+
+      <div class="subcard events-card">
+        <div class="subcard-header">
+          <h3>实时事件流 (SSE Bus)</h3>
+          <button class="btn btn-xs btn-ghost" id="btnClearEvents">清屏</button>
+        </div>
+        <pre class="event-log" id="eventLog"></pre>
+      </div>
+    </section>
+  </main>
+
+  <!-- Brain Settings Modal -->
+  <div class="modal-backdrop hidden" id="settingsModal">
+    <div class="modal">
+      <div class="modal-header">
+        <h3>超级大脑模型配置 (OpenAI 兼容接口)</h3>
+        <button class="btn btn-xs btn-ghost" data-close-modal="settingsModal">关闭</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>API Base URL</span>
+          <input id="cfgBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
+        </label>
+        <label class="field">
+          <span>API Key（留空表示保留当前已保存密钥）</span>
+          <input id="cfgApiKey" type="password" placeholder="sk-..." />
+        </label>
+        <div class="field-row">
+          <label class="field" style="flex:1">
+            <span>模型 ID</span>
+            <input id="cfgModel" type="text" placeholder="gpt-6.1-sol" list="modelSuggestions" />
+            <datalist id="modelSuggestions"></datalist>
+          </label>
+          <button class="btn btn-ghost" id="btnFetchModels" type="button" style="align-self:flex-end">拉取模型列表</button>
+        </div>
+        <div class="muted" id="cfgHint"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-ghost" data-close-modal="settingsModal">取消</button>
+        <button class="btn btn-primary" id="btnSaveSettings">保存配置</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Task Inspector / Diff Modal -->
+  <div class="modal-backdrop hidden" id="inspectModal">
+    <div class="modal modal-wide">
+      <div class="modal-header">
+        <h3 id="inspectTitle">任务详情 &amp; Diff</h3>
+        <button class="btn btn-xs btn-ghost" data-close-modal="inspectModal">关闭</button>
+      </div>
+      <div class="modal-body" id="inspectBody">Loading...</div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

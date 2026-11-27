@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.kovra/
+*.log
+*.db
+*.db-shm
+*.db-wal
+.DS_Store
+Thumbs.db

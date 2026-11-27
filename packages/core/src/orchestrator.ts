@@ -1,0 +1,1085 @@
+import { randomUUID } from "node:crypto";
+import { EventBus } from "./event-bus.ts";
+import {
+  HandoffCompiler,
+  renderHandoffPrompt,
+  renderInitialPrompt,
+} from "./handoff-compiler.ts";
+import type { LedgerStore } from "./ledger-store.ts";
+import type { DriverRouter } from "./router.ts";
+import type {
+  AgentDriver,
+  AgentRole,
+  ConsultationRecord,
+  EscalationEntry,
+  HandoffPack,
+  HandoffReason,
+  KovraConfig,
+  NormalizedAgentEvent,
+  PermissionMode,
+  RoutingPolicy,
+  RunRecord,
+  TaskLedger,
+  VerificationResult,
+  WorkflowStageSpec,
+  WorkspaceAdapter,
+} from "./types.ts";
+import { RunWatchdog } from "./watchdog.ts";
+
+export interface CreateTaskInput {
+  repoPath: string;
+  goal: string;
+  acceptanceCriteria?: string[];
+  verifyCommand?: string;
+  baseBranch?: string;
+  routingPolicy?: Partial<RoutingPolicy>;
+  maxCostUsd?: number;
+  maxTurns?: number;
+}
+
+export interface RunTaskOptions {
+  driverId?: string;
+  role?: AgentRole;
+  permissionMode?: PermissionMode;
+  handoffPack?: HandoffPack;
+  roleInstruction?: string;
+  excludeDrivers?: string[];
+  skipAutoVerify?: boolean;
+}
+
+export interface DispatchOptions {
+  driverId?: string;
+  role?: AgentRole;
+  instruction?: string;
+  permissionMode?: PermissionMode;
+  excludeDrivers?: string[];
+  skipAutoVerify?: boolean;
+}
+
+export interface ConsultOptions {
+  driverId?: string;
+  question: string;
+  includeDiff?: boolean;
+}
+
+export interface EscalateOptions {
+  question: string;
+  reason: string;
+  options?: string[];
+}
+
+export interface HandoffOptions {
+  toDriver?: string;
+  reason?: HandoffReason;
+  nextStepInstruction?: string;
+  role?: AgentRole;
+  resumeImmediately?: boolean;
+}
+
+export interface CrossReviewOptions {
+  reviewerDriver?: string;
+  implementerDriver?: string;
+  maxRounds?: number;
+}
+
+const DECISION_REGEX = /\[KOVRA_DECISION:\s*(.+?)\]/gi;
+const DEAD_END_REGEX = /\[KOVRA_DEAD_END:\s*(.+?)\s*\|\s*(.+?)\]/gi;
+
+export class KovraOrchestrator {
+  readonly ledger: LedgerStore;
+  readonly router: DriverRouter;
+  readonly workspace: WorkspaceAdapter;
+  readonly bus: EventBus;
+  readonly handoffCompiler: HandoffCompiler;
+  readonly config: KovraConfig;
+
+  private readonly activeAbortControllers = new Map<
+    string,
+    { controller: AbortController; driver: AgentDriver; runId: string; cancelledByUser?: boolean }
+  >();
+
+  constructor(deps: {
+    ledger: LedgerStore;
+    router: DriverRouter;
+    workspace: WorkspaceAdapter;
+    bus?: EventBus;
+    handoffCompiler?: HandoffCompiler;
+    config: KovraConfig;
+  }) {
+    this.ledger = deps.ledger;
+    this.router = deps.router;
+    this.workspace = deps.workspace;
+    this.bus = deps.bus ?? new EventBus();
+    this.handoffCompiler = deps.handoffCompiler ?? new HandoffCompiler();
+    this.config = deps.config;
+  }
+
+  async createTask(input: CreateTaskInput): Promise<TaskLedger> {
+    const taskId = `task_${randomUUID().slice(0, 8)}`;
+    const now = Date.now();
+
+    const wt = await this.workspace.prepareWorktree(input.repoPath, taskId, input.baseBranch);
+
+    const routingPolicy: RoutingPolicy = {
+      ...this.config.defaultRoutingPolicy,
+      ...input.routingPolicy,
+      preferredOrder:
+        input.routingPolicy?.preferredOrder ?? this.config.defaultRoutingPolicy.preferredOrder,
+    };
+
+    const task = this.ledger.createTask({
+      id: taskId,
+      repoPath: input.repoPath,
+      worktreePath: wt.worktreePath,
+      branchName: wt.branchName,
+      goal: input.goal,
+      acceptanceCriteria: input.acceptanceCriteria ?? [],
+      verifyCommand: input.verifyCommand,
+      status: "PENDING",
+      routingPolicy,
+      budget: {
+        maxCostUsd: input.maxCostUsd,
+        maxTurns: input.maxTurns,
+        spentCostUsd: 0,
+        spentTurns: 0,
+      },
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    this.bus.emit({
+      type: "task.created",
+      taskId: task.id,
+      timestamp: now,
+      data: { goal: task.goal, worktreePath: task.worktreePath, branchName: task.branchName },
+    });
+
+    return task;
+  }
+
+  async runTask(taskId: string, options: RunTaskOptions = {}): Promise<TaskLedger> {
+    let task = this.requireTask(taskId);
+    const role: AgentRole = options.role ?? "implement";
+    const maxFailovers = task.routingPolicy.maxFailovers ?? 3;
+    const excludedDrivers = new Set<string>(options.excludeDrivers ?? []);
+
+    let explicitDriverId = options.driverId;
+    let currentHandoff = options.handoffPack;
+    let failoverCount = 0;
+
+    while (true) {
+      task = this.requireTask(taskId);
+
+      const driver = await this.router.selectDriver({
+        role,
+        policy: task.routingPolicy,
+        explicitDriverId,
+        excludeDrivers: [...excludedDrivers],
+      });
+      explicitDriverId = undefined;
+
+      if (currentHandoff && !currentHandoff.toDriver) {
+        currentHandoff.toDriver = driver.profile.id;
+        this.ledger.updateHandoffTarget(currentHandoff.id, driver.profile.id);
+      }
+
+      const repoMemory = this.ledger.listMemory(task.repoPath, 15);
+      const basePrompt = currentHandoff
+        ? renderHandoffPrompt(currentHandoff, role, options.roleInstruction)
+        : renderInitialPrompt(task, role, repoMemory);
+      const prompt =
+        !currentHandoff && options.roleInstruction
+          ? `${basePrompt}\n\n## Specific Instruction\n${options.roleInstruction}`
+          : basePrompt;
+
+      const outcome = await this.executeSingleRun({
+        task,
+        driver,
+        role,
+        prompt,
+        permissionMode: options.permissionMode ?? this.config.permissionMode,
+        handoffInId: currentHandoff?.id,
+      });
+
+      if (outcome.kind === "completed") {
+        let verification: VerificationResult | undefined;
+        if (
+          !options.skipAutoVerify &&
+          this.config.autoVerify &&
+          task.verifyCommand &&
+          role !== "review" &&
+          role !== "research"
+        ) {
+          this.transitionTaskStatus(taskId, "VERIFYING", null, null);
+          verification = await this.workspace.runVerification(task.worktreePath, task.verifyCommand);
+          this.ledger.appendEvent({
+            taskId,
+            runId: outcome.run.id,
+            driverId: driver.profile.id,
+            eventType: "verification",
+            payload: verification,
+          });
+          this.bus.emit({
+            type: "verification.completed",
+            taskId,
+            runId: outcome.run.id,
+            driverId: driver.profile.id,
+            timestamp: Date.now(),
+            data: { ok: verification.ok, exitCode: verification.exitCode, command: verification.command },
+          });
+
+          if (!verification.ok && failoverCount < maxFailovers) {
+            failoverCount += 1;
+            const snapshot = await this.workspace.captureSnapshot(
+              task.worktreePath,
+              task.branchName,
+              verification,
+            );
+            currentHandoff = await this.handoffCompiler.compile({
+              task: this.requireTask(taskId),
+              fromDriver: driver.profile.id,
+              reason: "STAGE_TRANSITION",
+              snapshot,
+              recentEvents: this.ledger.getTaskEvents(taskId, 40),
+              repoMemory,
+              nextStepInstruction: `Verification command \`${verification.command}\` failed (exit ${verification.exitCode}). Diagnose the failure output and fix the issue.`,
+            });
+            this.ledger.saveHandoff(currentHandoff);
+            continue;
+          }
+        }
+
+        const nextStatus = verification && !verification.ok ? "FAILED" : "READY_FOR_HUMAN";
+        this.transitionTaskStatus(taskId, nextStatus, null, null);
+        return this.requireTask(taskId);
+      }
+
+      if (outcome.kind === "failover") {
+        failoverCount += 1;
+        excludedDrivers.add(driver.profile.id);
+
+        const isQuotaReason =
+          outcome.reason === "QUOTA_EXHAUSTED" || outcome.reason === "RATE_LIMITED";
+        const effectiveCooldownSec = isQuotaReason
+          ? Math.max(outcome.cooldownSec ?? 0, this.config.watchdog.defaultCooldownSec)
+          : (outcome.cooldownSec ?? 0);
+
+        if (effectiveCooldownSec > 0) {
+          const cd = this.ledger.setDriverCooldown(
+            driver.profile.id,
+            outcome.detail ?? outcome.reason,
+            effectiveCooldownSec,
+          );
+          this.bus.emit({
+            type: "driver.cooldown",
+            taskId,
+            driverId: driver.profile.id,
+            timestamp: Date.now(),
+            data: { reason: cd.reason, untilTs: cd.untilTs },
+          });
+        }
+
+        if (failoverCount > maxFailovers) {
+          this.transitionTaskStatus(taskId, "FAILED", null, null);
+          throw new Error(
+            `Exceeded max failovers (${maxFailovers}) on task ${taskId}. Last failure (${driver.profile.id}): ${outcome.detail ?? outcome.reason}`,
+          );
+        }
+
+        this.transitionTaskStatus(taskId, "HANDING_OFF", null, null);
+
+        const snapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
+        const pack = await this.handoffCompiler.compile({
+          task: this.requireTask(taskId),
+          fromDriver: driver.profile.id,
+          reason: outcome.reason,
+          snapshot,
+          recentEvents: this.ledger.getTaskEvents(taskId, 50),
+          repoMemory,
+        });
+        this.ledger.saveHandoff(pack);
+
+        this.bus.emit({
+          type: "handoff.triggered",
+          taskId,
+          driverId: driver.profile.id,
+          timestamp: Date.now(),
+          data: { handoffId: pack.id, reason: pack.reason, fromDriver: pack.fromDriver },
+        });
+
+        currentHandoff = pack;
+        continue;
+      }
+
+      if (outcome.kind === "cancelled") {
+        this.transitionTaskStatus(taskId, "CANCELLED", null, null);
+        return this.requireTask(taskId);
+      }
+
+      this.transitionTaskStatus(taskId, "FAILED", null, null);
+      throw new Error(outcome.detail ?? `Task ${taskId} aborted`);
+    }
+  }
+
+  getActiveTaskIds(): string[] {
+    return [...this.activeAbortControllers.keys()];
+  }
+
+  async cancelTask(taskId: string, reason = "Cancelled by user"): Promise<TaskLedger> {
+    const task = this.requireTask(taskId);
+    const active = this.activeAbortControllers.get(taskId);
+    if (active) {
+      active.cancelledByUser = true;
+      active.controller.abort();
+      await active.driver.interrupt?.(active.runId);
+    }
+
+    // Mark any currently RUNNING run record as INTERRUPTED immediately.
+    const now = Date.now();
+    for (const run of task.runs) {
+      if (run.status === "RUNNING") {
+        this.ledger.updateRun({
+          ...run,
+          status: "INTERRUPTED",
+          endedAt: now,
+          errorMessage: reason,
+        });
+      }
+    }
+
+    this.transitionTaskStatus(taskId, "CANCELLED", null, null);
+    this.ledger.appendEvent({
+      taskId,
+      eventType: "task.cancelled",
+      payload: { reason },
+      createdAt: now,
+    });
+    this.bus.emit({
+      type: "task.cancelled",
+      taskId,
+      timestamp: now,
+      data: { reason },
+    });
+
+    return this.requireTask(taskId);
+  }
+
+  async cancelAll(reason = "Emergency stop all tasks"): Promise<string[]> {
+    const ids = new Set<string>(this.activeAbortControllers.keys());
+    for (const task of this.ledger.listTasks(50)) {
+      if (task.status === "RUNNING" || task.status === "VERIFYING" || task.status === "HANDING_OFF") {
+        ids.add(task.id);
+      }
+    }
+    const cancelled: string[] = [];
+    for (const id of ids) {
+      await this.cancelTask(id, reason);
+      cancelled.push(id);
+    }
+    return cancelled;
+  }
+
+  async handoffTask(taskId: string, options: HandoffOptions = {}): Promise<{
+    pack: HandoffPack;
+    task: TaskLedger;
+  }> {
+    const task = this.requireTask(taskId);
+
+    const active = this.activeAbortControllers.get(taskId);
+    const fromDriver = active?.driver.profile.id ?? task.activeDriverId ?? task.runs.at(-1)?.driverId ?? "human";
+    if (active) {
+      active.controller.abort();
+      await active.driver.interrupt?.(active.runId);
+    }
+
+    this.transitionTaskStatus(taskId, "HANDING_OFF", null, null);
+
+    const snapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
+    const pack = await this.handoffCompiler.compile({
+      task: this.requireTask(taskId),
+      fromDriver,
+      toDriver: options.toDriver,
+      reason: options.reason ?? "MANUAL",
+      snapshot,
+      recentEvents: this.ledger.getTaskEvents(taskId, 50),
+      repoMemory: this.ledger.listMemory(task.repoPath, 15),
+      nextStepInstruction: options.nextStepInstruction,
+    });
+    this.ledger.saveHandoff(pack);
+
+    this.bus.emit({
+      type: "handoff.compiled",
+      taskId,
+      driverId: fromDriver,
+      timestamp: Date.now(),
+      data: { handoffId: pack.id, fromDriver, toDriver: options.toDriver, reason: pack.reason },
+    });
+
+    if (options.resumeImmediately !== false) {
+      const updated = await this.runTask(taskId, {
+        driverId: options.toDriver,
+        role: options.role ?? "implement",
+        handoffPack: pack,
+        excludeDrivers: options.toDriver ? [] : [fromDriver],
+      });
+      return { pack, task: updated };
+    }
+
+    return { pack, task: this.requireTask(taskId) };
+  }
+
+  /**
+   * Primitive 1: dispatch — assign a worker (with automatic Watchdog failover) for a focused instruction.
+   */
+  async dispatch(taskId: string, options: DispatchOptions = {}): Promise<TaskLedger> {
+    const task = this.requireTask(taskId);
+    const hasPriorContext = task.runs.length > 0 || task.consultations.length > 0 || task.escalations.length > 0;
+    let handoffPack: HandoffPack | undefined;
+
+    if (hasPriorContext) {
+      const snapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
+      const consultNotes = task.consultations
+        .slice(-3)
+        .map((c) => `[Peer ${c.driverId}] Q: ${c.question}\nA: ${c.answer}`)
+        .join("\n\n");
+      const humanNotes = task.escalations
+        .filter((e) => e.status === "RESOLVED")
+        .map((e) => `[Human Answer] ${e.question} -> ${e.answer}`)
+        .join("\n");
+
+      const combinedInstruction = [
+        options.instruction ?? "Continue advancing the task.",
+        consultNotes ? `Recent peer consultation notes:\n${consultNotes}` : "",
+        humanNotes ? `Human decisions:\n${humanNotes}` : "",
+      ]
+        .filter(Boolean)
+        .join("\n\n");
+
+      handoffPack = await this.handoffCompiler.compile({
+        task,
+        fromDriver: task.runs.at(-1)?.driverId ?? "router",
+        toDriver: options.driverId,
+        reason: "STAGE_TRANSITION",
+        snapshot,
+        recentEvents: this.ledger.getTaskEvents(taskId, 30),
+        repoMemory: this.ledger.listMemory(task.repoPath, 12),
+        nextStepInstruction: combinedInstruction,
+      });
+      this.ledger.saveHandoff(handoffPack);
+    }
+
+    return this.runTask(taskId, {
+      driverId: options.driverId,
+      role: options.role ?? "implement",
+      permissionMode: options.permissionMode,
+      handoffPack,
+      roleInstruction: !handoffPack ? options.instruction : undefined,
+      excludeDrivers: options.excludeDrivers,
+      skipAutoVerify: options.skipAutoVerify,
+    });
+  }
+
+  /**
+   * Primitive 3: consult — lightweight read-only heterogeneous peer consultation ("ask a peer agent").
+   */
+  async consult(taskId: string, options: ConsultOptions): Promise<ConsultationRecord> {
+    const task = this.requireTask(taskId);
+    const lastDriver = task.runs.at(-1)?.driverId;
+
+    // Prefer a genuinely different peer driver when none is explicitly specified.
+    let driver: AgentDriver;
+    if (options.driverId) {
+      driver = await this.router.selectDriver({
+        role: "review",
+        policy: task.routingPolicy,
+        explicitDriverId: options.driverId,
+      });
+    } else {
+      try {
+        driver = await this.router.selectDriver({
+          role: "review",
+          policy: task.routingPolicy,
+          excludeDrivers: lastDriver ? [lastDriver] : [],
+        });
+      } catch {
+        // Fallback to any available driver if only one engine is installed.
+        driver = await this.router.selectDriver({
+          role: "review",
+          policy: task.routingPolicy,
+        });
+      }
+    }
+
+    const snapshot =
+      options.includeDiff !== false
+        ? await this.workspace.captureSnapshot(task.worktreePath, task.branchName)
+        : undefined;
+
+    const promptParts = [
+      `# Kovra Peer Consultation (Read-Only)`,
+      `Task Goal: ${task.goal}`,
+      "",
+      `## Question from Peer/Router`,
+      options.question,
+      "",
+      `Instructions: Do NOT modify files. Provide concise, concrete, high-signal technical advice.`,
+    ];
+
+    if (snapshot && (snapshot.changedFiles.length > 0 || snapshot.diffExcerpt)) {
+      promptParts.push(
+        "",
+        "## Current Workspace Snapshot",
+        `Changed files: ${snapshot.changedFiles.join(", ") || "(none)"}`,
+      );
+      if (snapshot.diffExcerpt) {
+        promptParts.push("```diff", snapshot.diffExcerpt, "```");
+      }
+    }
+
+    const controller = new AbortController();
+    const runId = `cns_${randomUUID().slice(0, 8)}`;
+    let answer = "";
+
+    const stream = driver.startRun({
+      runId,
+      taskId,
+      worktreePath: task.worktreePath,
+      prompt: promptParts.join("\n"),
+      role: "review",
+      permissionMode: "read-only",
+      signal: controller.signal,
+    });
+
+    for await (const event of stream) {
+      if (event.type === "message") {
+        answer = event.text;
+      } else if (event.type === "completed" && event.summary) {
+        answer = event.summary;
+      }
+    }
+
+    const record: ConsultationRecord = {
+      id: `consult_${randomUUID().slice(0, 8)}`,
+      taskId,
+      driverId: driver.profile.id,
+      question: options.question,
+      answer: answer.trim() || "(no response)",
+      createdAt: Date.now(),
+    };
+
+    this.ledger.addConsultation(record);
+    this.ledger.appendEvent({
+      taskId,
+      driverId: driver.profile.id,
+      eventType: "consult.completed",
+      payload: record,
+    });
+    this.bus.emit({
+      type: "consult.completed",
+      taskId,
+      driverId: driver.profile.id,
+      timestamp: record.createdAt,
+      data: { consultationId: record.id, question: record.question, answer: record.answer },
+    });
+
+    return record;
+  }
+
+  /**
+   * Primitive 4: verify — run an objective verification command inside the task's worktree.
+   * Safe to invoke even while a background run is active (will not clobber RUNNING state).
+   */
+  async verify(taskId: string, command?: string): Promise<VerificationResult> {
+    const task = this.requireTask(taskId);
+    const cmd = command ?? task.verifyCommand;
+    if (!cmd) {
+      throw new Error(`No verification command provided or configured for task ${taskId}`);
+    }
+
+    const isActivelyRunning = this.activeAbortControllers.has(taskId) || task.status === "RUNNING";
+    const priorStatus = task.status;
+
+    if (!isActivelyRunning) {
+      this.transitionTaskStatus(taskId, "VERIFYING", null, null);
+    }
+
+    const result = await this.workspace.runVerification(task.worktreePath, cmd);
+    this.ledger.appendEvent({
+      taskId,
+      eventType: "verification",
+      payload: result,
+    });
+    this.bus.emit({
+      type: "verification.completed",
+      taskId,
+      timestamp: result.ranAt,
+      data: { ok: result.ok, exitCode: result.exitCode, command: result.command },
+    });
+
+    if (!isActivelyRunning && !this.activeAbortControllers.has(taskId)) {
+      const nextStatus = priorStatus === "VERIFYING" || priorStatus === "PENDING"
+        ? (result.ok ? "READY_FOR_HUMAN" : "FAILED")
+        : priorStatus;
+      this.transitionTaskStatus(taskId, nextStatus, null, null);
+    }
+
+    return result;
+  }
+
+  /**
+   * Primitive 5: escalate — pause task and request human decision/approval.
+   */
+  escalate(taskId: string, options: EscalateOptions): EscalationEntry {
+    this.requireTask(taskId);
+    const entry: EscalationEntry = {
+      id: `esc_${randomUUID().slice(0, 8)}`,
+      taskId,
+      question: options.question,
+      reason: options.reason,
+      options: options.options,
+      status: "OPEN",
+      createdAt: Date.now(),
+    };
+    this.ledger.addEscalation(entry);
+    this.transitionTaskStatus(taskId, "WAITING_APPROVAL", null, null);
+    this.ledger.appendEvent({
+      taskId,
+      eventType: "escalation.opened",
+      payload: entry,
+    });
+    this.bus.emit({
+      type: "escalation.opened",
+      taskId,
+      timestamp: entry.createdAt,
+      data: { escalationId: entry.id, question: entry.question, options: entry.options, reason: entry.reason },
+    });
+    return entry;
+  }
+
+  resolveEscalation(taskId: string, answer: string, escalationId?: string): EscalationEntry {
+    const task = this.requireTask(taskId);
+    const target = escalationId
+      ? task.escalations.find((e) => e.id === escalationId)
+      : [...task.escalations].reverse().find((e) => e.status === "OPEN");
+    if (!target) {
+      throw new Error(`No open escalation found for task ${taskId}`);
+    }
+    this.ledger.resolveEscalation(target.id, answer);
+    this.transitionTaskStatus(taskId, "PENDING", null, null);
+    const resolved: EscalationEntry = {
+      ...target,
+      status: "RESOLVED",
+      answer,
+      resolvedAt: Date.now(),
+    };
+    this.ledger.appendEvent({
+      taskId,
+      eventType: "escalation.resolved",
+      payload: resolved,
+    });
+    this.bus.emit({
+      type: "escalation.resolved",
+      taskId,
+      timestamp: resolved.resolvedAt!,
+      data: { escalationId: resolved.id, answer },
+    });
+    return resolved;
+  }
+
+  async runPipeline(taskId: string, stages: WorkflowStageSpec[]): Promise<TaskLedger> {
+    let task = this.requireTask(taskId);
+    let lastDriver: string | undefined;
+
+    for (const stage of stages) {
+      const snapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
+      const pack = lastDriver
+        ? await this.handoffCompiler.compile({
+            task: this.requireTask(taskId),
+            fromDriver: lastDriver,
+            toDriver: stage.driverId,
+            reason: "STAGE_TRANSITION",
+            snapshot,
+            recentEvents: this.ledger.getTaskEvents(taskId, 40),
+            repoMemory: this.ledger.listMemory(task.repoPath, 15),
+            nextStepInstruction: stage.promptTemplate ?? `Execute stage "${stage.name}" as ${stage.role}.`,
+          })
+        : undefined;
+
+      if (pack) {
+        this.ledger.saveHandoff(pack);
+      }
+
+      task = await this.runTask(taskId, {
+        driverId: stage.driverId,
+        role: stage.role,
+        permissionMode: stage.permissionMode,
+        handoffPack: pack,
+        roleInstruction: stage.promptTemplate,
+        excludeDrivers: stage.excludeDrivers,
+      });
+
+      lastDriver = task.runs.at(-1)?.driverId;
+    }
+
+    return this.requireTask(taskId);
+  }
+
+  async runCrossReview(taskId: string, options: CrossReviewOptions = {}): Promise<TaskLedger> {
+    const task = this.requireTask(taskId);
+    const implementerId = options.implementerDriver ?? task.runs.at(-1)?.driverId;
+    const maxRounds = options.maxRounds ?? 2;
+
+    for (let round = 1; round <= maxRounds; round += 1) {
+      const currentTask = this.requireTask(taskId);
+      const snapshot = await this.workspace.captureSnapshot(currentTask.worktreePath, currentTask.branchName);
+      const reviewPack = await this.handoffCompiler.compile({
+        task: currentTask,
+        fromDriver: implementerId ?? "implementer",
+        toDriver: options.reviewerDriver,
+        reason: "STAGE_TRANSITION",
+        snapshot,
+        recentEvents: this.ledger.getTaskEvents(taskId, 30),
+        repoMemory: this.ledger.listMemory(currentTask.repoPath, 10),
+        nextStepInstruction:
+          "Perform a strict code review of the current workspace diff against the goal and acceptance criteria. " +
+          "Do NOT edit files. If everything is solid, include `[REVIEW_APPROVED]` in your final response. " +
+          "Otherwise include `[REVIEW_CHANGES_REQUESTED]` followed by concrete, actionable defects.",
+      });
+      this.ledger.saveHandoff(reviewPack);
+
+      await this.runTask(taskId, {
+        driverId: options.reviewerDriver,
+        role: "review",
+        permissionMode: "read-only",
+        handoffPack: reviewPack,
+        excludeDrivers: !options.reviewerDriver && implementerId ? [implementerId] : [],
+      });
+
+      const afterReview = this.requireTask(taskId);
+      const reviewRun = afterReview.runs.at(-1);
+      const reviewSummary = reviewRun?.summary ?? "";
+
+      if (/\[REVIEW_APPROVED\]/i.test(reviewSummary) || !/\[REVIEW_CHANGES_REQUESTED\]/i.test(reviewSummary)) {
+        return afterReview;
+      }
+
+      const fixSnapshot = await this.workspace.captureSnapshot(afterReview.worktreePath, afterReview.branchName);
+      const fixPack = await this.handoffCompiler.compile({
+        task: afterReview,
+        fromDriver: reviewRun?.driverId ?? "reviewer",
+        toDriver: implementerId,
+        reason: "REVIEW_FEEDBACK",
+        snapshot: fixSnapshot,
+        recentEvents: this.ledger.getTaskEvents(taskId, 30),
+        repoMemory: this.ledger.listMemory(afterReview.repoPath, 10),
+        nextStepInstruction: `Address the following cross-model code review findings (round ${round}/${maxRounds}):\n\n${reviewSummary}`,
+      });
+      this.ledger.saveHandoff(fixPack);
+
+      await this.runTask(taskId, {
+        driverId: implementerId,
+        role: "fix",
+        handoffPack: fixPack,
+      });
+    }
+
+    return this.requireTask(taskId);
+  }
+
+  private async executeSingleRun(params: {
+    task: TaskLedger;
+    driver: AgentDriver;
+    role: AgentRole;
+    prompt: string;
+    permissionMode: PermissionMode;
+    handoffInId?: string;
+  }): Promise<
+    | { kind: "completed"; run: RunRecord }
+    | { kind: "failover"; run: RunRecord; reason: HandoffReason; detail?: string; cooldownSec?: number }
+    | { kind: "cancelled"; run: RunRecord; detail?: string }
+    | { kind: "aborted"; run: RunRecord; detail?: string }
+  > {
+    const runId = `run_${randomUUID().slice(0, 8)}`;
+    const run: RunRecord = {
+      id: runId,
+      taskId: params.task.id,
+      driverId: params.driver.profile.id,
+      role: params.role,
+      status: "RUNNING",
+      startedAt: Date.now(),
+      usage: { inputTokens: 0, outputTokens: 0, costUsd: 0 },
+      handoffInId: params.handoffInId,
+    };
+
+    this.ledger.createRun(run);
+    this.transitionTaskStatus(params.task.id, "RUNNING", runId, params.driver.profile.id);
+
+    this.bus.emit({
+      type: "run.started",
+      taskId: params.task.id,
+      runId,
+      driverId: params.driver.profile.id,
+      timestamp: run.startedAt,
+      data: { role: params.role, handoffInId: params.handoffInId },
+    });
+
+    const controller = new AbortController();
+    this.activeAbortControllers.set(params.task.id, {
+      controller,
+      driver: params.driver,
+      runId,
+    });
+
+    const watchdog = new RunWatchdog(this.config.watchdog);
+    let stalled = false;
+    const stallTimer = setInterval(() => {
+      if (watchdog.isStalled()) {
+        stalled = true;
+        controller.abort();
+        void params.driver.interrupt?.(runId);
+      }
+    }, Math.min(5000, Math.max(500, Math.floor(this.config.watchdog.stallTimeoutMs / 4))));
+
+    let lastMessage = "";
+    let finalSummary = "";
+
+    try {
+      const stream = params.driver.startRun({
+        runId,
+        taskId: params.task.id,
+        worktreePath: params.task.worktreePath,
+        prompt: params.prompt,
+        role: params.role,
+        permissionMode: params.permissionMode,
+        maxBudgetUsd: params.task.budget.maxCostUsd,
+        signal: controller.signal,
+      });
+
+      for await (const event of stream) {
+        this.recordNormalizedEvent(params.task.id, run, event);
+
+        if (event.type === "message") {
+          lastMessage = event.text;
+          this.extractStructuredAnnotations(params.task.id, run, event.text);
+        } else if (event.type === "completed") {
+          finalSummary = event.summary || lastMessage;
+          this.extractStructuredAnnotations(params.task.id, run, finalSummary);
+        } else if (event.type === "usage") {
+          run.usage.inputTokens += event.inputTokens;
+          run.usage.outputTokens += event.outputTokens;
+          run.usage.costUsd += event.costUsd ?? 0;
+          const current = this.requireTask(params.task.id);
+          this.ledger.updateTaskState(params.task.id, {
+            budget: {
+              ...current.budget,
+              spentCostUsd: current.budget.spentCostUsd + (event.costUsd ?? 0),
+              spentTurns: current.budget.spentTurns + 1,
+            },
+          });
+        } else if (event.type === "permission_request") {
+          const allow =
+            params.permissionMode === "full-auto" ||
+            (params.permissionMode === "workspace-write" && event.risk !== "high");
+          await params.driver.respondPermission?.(runId, event.requestId, allow);
+        }
+
+        const currentBudget = this.requireTask(params.task.id).budget;
+        const verdict = watchdog.inspectEvent(event, currentBudget);
+
+        if (verdict.action === "failover") {
+          controller.abort();
+          await params.driver.interrupt?.(runId);
+
+          run.status =
+            verdict.reason === "QUOTA_EXHAUSTED" || verdict.reason === "RATE_LIMITED"
+              ? "FAILED_QUOTA"
+              : verdict.reason === "LOOP_STUCK"
+                ? "FAILED_LOOP"
+                : "FAILED_ERROR";
+          run.endedAt = Date.now();
+          run.errorMessage = verdict.detail;
+          this.ledger.updateRun(run);
+
+          this.bus.emit({
+            type: "watchdog.alert",
+            taskId: params.task.id,
+            runId,
+            driverId: params.driver.profile.id,
+            timestamp: run.endedAt,
+            data: { action: "failover", reason: verdict.reason, detail: verdict.detail },
+          });
+
+          return {
+            kind: "failover",
+            run,
+            reason: verdict.reason ?? "ERROR_RECOVERY",
+            detail: verdict.detail,
+            cooldownSec: verdict.cooldownSec,
+          };
+        }
+
+        if (verdict.action === "abort") {
+          controller.abort();
+          await params.driver.interrupt?.(runId);
+          run.status = "FAILED_ERROR";
+          run.endedAt = Date.now();
+          run.errorMessage = verdict.detail;
+          this.ledger.updateRun(run);
+          return { kind: "aborted", run, detail: verdict.detail };
+        }
+      }
+
+      if (stalled) {
+        run.status = "FAILED_STALL";
+        run.endedAt = Date.now();
+        run.errorMessage = `Stalled for more than ${this.config.watchdog.stallTimeoutMs}ms`;
+        this.ledger.updateRun(run);
+        return {
+          kind: "failover",
+          run,
+          reason: "STALL_TIMEOUT",
+          detail: run.errorMessage,
+          cooldownSec: 60,
+        };
+      }
+
+      if (controller.signal.aborted) {
+        const wasCancelled = this.activeAbortControllers.get(params.task.id)?.cancelledByUser === true;
+        run.status = "INTERRUPTED";
+        run.endedAt = Date.now();
+        run.errorMessage = wasCancelled ? "Cancelled by user" : "Interrupted by orchestrator";
+        this.ledger.updateRun(run);
+        return wasCancelled
+          ? { kind: "cancelled", run, detail: run.errorMessage }
+          : { kind: "aborted", run, detail: run.errorMessage };
+      }
+
+      run.status = "COMPLETED";
+      run.endedAt = Date.now();
+      run.summary = finalSummary || lastMessage || "Completed run.";
+      this.ledger.updateRun(run);
+
+      this.bus.emit({
+        type: "run.finished",
+        taskId: params.task.id,
+        runId,
+        driverId: params.driver.profile.id,
+        timestamp: run.endedAt,
+        data: { status: run.status, summary: run.summary },
+      });
+
+      return { kind: "completed", run };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      run.endedAt = Date.now();
+      if (stalled) {
+        run.status = "FAILED_STALL";
+        run.errorMessage = `Stalled for more than ${this.config.watchdog.stallTimeoutMs}ms`;
+        this.ledger.updateRun(run);
+        return {
+          kind: "failover",
+          run,
+          reason: "STALL_TIMEOUT",
+          detail: run.errorMessage,
+          cooldownSec: 60,
+        };
+      }
+      if (controller.signal.aborted) {
+        const wasCancelled = this.activeAbortControllers.get(params.task.id)?.cancelledByUser === true;
+        run.status = "INTERRUPTED";
+        run.errorMessage = wasCancelled ? "Cancelled by user" : "Interrupted by orchestrator";
+        this.ledger.updateRun(run);
+        return wasCancelled
+          ? { kind: "cancelled", run, detail: run.errorMessage }
+          : { kind: "aborted", run, detail: run.errorMessage };
+      }
+      run.status = "FAILED_ERROR";
+      run.errorMessage = message;
+      this.ledger.updateRun(run);
+      return {
+        kind: "failover",
+        run,
+        reason: "ERROR_RECOVERY",
+        detail: message,
+        cooldownSec: 30,
+      };
+    } finally {
+      clearInterval(stallTimer);
+      this.activeAbortControllers.delete(params.task.id);
+    }
+  }
+
+  private recordNormalizedEvent(taskId: string, run: RunRecord, event: NormalizedAgentEvent): void {
+    this.ledger.appendEvent({
+      taskId,
+      runId: run.id,
+      driverId: run.driverId,
+      eventType: event.type,
+      payload: event,
+    });
+    this.bus.emit({
+      type: "run.event",
+      taskId,
+      runId: run.id,
+      driverId: run.driverId,
+      timestamp: Date.now(),
+      data: event as unknown as Record<string, unknown>,
+    });
+  }
+
+  private extractStructuredAnnotations(taskId: string, run: RunRecord, text: string): void {
+    for (const match of text.matchAll(DECISION_REGEX)) {
+      const summary = match[1]?.trim();
+      if (summary) {
+        this.ledger.addDecision({
+          id: `dec_${randomUUID().slice(0, 8)}`,
+          taskId,
+          runId: run.id,
+          authorDriver: run.driverId,
+          summary,
+          createdAt: Date.now(),
+        });
+      }
+    }
+    for (const match of text.matchAll(DEAD_END_REGEX)) {
+      const approach = match[1]?.trim();
+      const reason = match[2]?.trim();
+      if (approach && reason) {
+        this.ledger.addDeadEnd({
+          id: `de_${randomUUID().slice(0, 8)}`,
+          taskId,
+          runId: run.id,
+          driver: run.driverId,
+          approach,
+          reason,
+          createdAt: Date.now(),
+        });
+      }
+    }
+  }
+
+  private transitionTaskStatus(
+    taskId: string,
+    status: TaskLedger["status"],
+    activeRunId: string | null | undefined,
+    activeDriverId: string | null | undefined,
+  ): void {
+    this.ledger.updateTaskState(taskId, { status, activeRunId, activeDriverId });
+    this.bus.emit({
+      type: "task.status_changed",
+      taskId,
+      runId: activeRunId ?? undefined,
+      driverId: activeDriverId ?? undefined,
+      timestamp: Date.now(),
+      data: { status },
+    });
+  }
+
+  private requireTask(taskId: string): TaskLedger {
+    const task = this.ledger.getTask(taskId);
+    if (!task) {
+      throw new Error(`Task not found: ${taskId}`);
+    }
+    return task;
+  }
+}

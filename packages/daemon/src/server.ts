@@ -1,0 +1,512 @@
+import { randomUUID } from "node:crypto";
+import { existsSync, readFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { OpenAiCompatibleClient, type KovraSystemEvent } from "../../core/src/index.ts";
+import type { KovraRuntime } from "./config.ts";
+
+export interface DaemonServerOptions {
+  host?: string;
+  port?: number;
+}
+
+const THIS_DIR = dirname(fileURLToPath(import.meta.url));
+const WEB_DIR = join(THIS_DIR, "..", "..", "web");
+
+export class KovraDaemonServer {
+  private readonly runtime: KovraRuntime;
+  private readonly host: string;
+  private readonly port: number;
+  private server?: Server;
+  private readonly startedAt = Date.now();
+  private readonly sseClients = new Set<ServerResponse>();
+  private unsubscribeBus?: () => void;
+
+  constructor(runtime: KovraRuntime, options: DaemonServerOptions = {}) {
+    this.runtime = runtime;
+    this.host = options.host ?? "127.0.0.1";
+    this.port = options.port ?? 4318;
+  }
+
+  async start(): Promise<{ host: string; port: number; url: string }> {
+    // Reconcile any stale RUNNING / VERIFYING / HANDING_OFF tasks from a previous crash/stop.
+    this.runtime.ledger.reconcileStaleRuns();
+
+    this.unsubscribeBus = this.runtime.bus.onAll((event) => {
+      this.broadcastSse(event);
+    });
+
+    this.server = createServer((req, res) => {
+      void this.handleRequest(req, res);
+    });
+
+    await new Promise<void>((resolvePromise, reject) => {
+      this.server!.once("error", reject);
+      this.server!.listen(this.port, this.host, () => {
+        this.server!.off("error", reject);
+        resolvePromise();
+      });
+    });
+
+    const address = this.server.address();
+    const actualPort = typeof address === "object" && address ? address.port : this.port;
+    return {
+      host: this.host,
+      port: actualPort,
+      url: `http://${this.host}:${actualPort}`,
+    };
+  }
+
+  async stop(): Promise<void> {
+    this.unsubscribeBus?.();
+    for (const client of this.sseClients) {
+      client.end();
+    }
+    this.sseClients.clear();
+    if (!this.server) return;
+    await new Promise<void>((resolvePromise) => {
+      this.server!.close(() => resolvePromise());
+    });
+    this.server = undefined;
+  }
+
+  private broadcastSse(event: KovraSystemEvent): void {
+    const payload = `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`;
+    for (const res of this.sseClients) {
+      try {
+        res.write(payload);
+      } catch {
+        this.sseClients.delete(res);
+      }
+    }
+  }
+
+  private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? "/", `http://${this.host}:${this.port}`);
+    const method = req.method ?? "GET";
+    const path = url.pathname;
+
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type");
+
+    if (method === "OPTIONS") {
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    try {
+      // Static Web Mission Control assets
+      if (method === "GET" && (path === "/" || path === "/index.html")) {
+        serveStaticFile(res, join(WEB_DIR, "index.html"), "text/html; charset=utf-8");
+        return;
+      }
+      if (method === "GET" && path === "/styles.css") {
+        serveStaticFile(res, join(WEB_DIR, "styles.css"), "text/css; charset=utf-8");
+        return;
+      }
+      if (method === "GET" && path === "/app.js") {
+        serveStaticFile(res, join(WEB_DIR, "app.js"), "application/javascript; charset=utf-8");
+        return;
+      }
+
+      if (method === "GET" && path === "/health") {
+        sendJson(res, 200, {
+          ok: true,
+          service: "kovra-daemon",
+          version: "0.2.0",
+          uptimeMs: Date.now() - this.startedAt,
+          repoPath: this.runtime.repoPath,
+          dataDir: this.runtime.config.dataDir,
+          brain: this.runtime.brain.getConfigSummary(),
+        });
+        return;
+      }
+
+      // === Super Brain Endpoints ===
+      if (method === "GET" && path === "/brain/state") {
+        sendJson(res, 200, {
+          config: this.runtime.brain.getConfigSummary(),
+          activeWorkers: this.runtime.brain.getActiveWorkers(),
+          messages: this.runtime.brain.getHistory(80),
+          repoPath: this.runtime.repoPath,
+        });
+        return;
+      }
+
+      if (method === "POST" && path === "/brain/chat") {
+        const body = await readJsonBody(req);
+        if (typeof body.message !== "string" || !body.message.trim()) {
+          sendJson(res, 400, { error: "Field 'message' is required" });
+          return;
+        }
+        const result = await this.runtime.brain.chat(body.message.trim());
+        sendJson(res, 200, result);
+        return;
+      }
+
+      if (method === "POST" && path === "/brain/config") {
+        const body = await readJsonBody(req);
+        const patch: Record<string, unknown> = {};
+        if (typeof body.baseUrl === "string" && body.baseUrl.trim()) {
+          patch.baseUrl = body.baseUrl.trim();
+        }
+        if (typeof body.model === "string" && body.model.trim()) {
+          patch.model = body.model.trim();
+        }
+        if (typeof body.apiKey === "string" && body.apiKey.trim()) {
+          patch.apiKey = body.apiKey.trim();
+        }
+        if (typeof body.enabled === "boolean") {
+          patch.enabled = body.enabled;
+        } else if (patch.baseUrl || patch.model || patch.apiKey) {
+          patch.enabled = true;
+        }
+        this.runtime.updateBrainConfig(patch);
+        sendJson(res, 200, { ok: true, config: this.runtime.brain.getConfigSummary() });
+        return;
+      }
+
+      if (method === "POST" && path === "/brain/models") {
+        const body = await readJsonBody(req);
+        const baseUrl =
+          typeof body.baseUrl === "string" && body.baseUrl.trim()
+            ? body.baseUrl.trim()
+            : this.runtime.config.brain.baseUrl;
+        const apiKey =
+          typeof body.apiKey === "string" && body.apiKey.trim()
+            ? body.apiKey.trim()
+            : this.runtime.config.brain.apiKey;
+        const client = new OpenAiCompatibleClient({
+          baseUrl,
+          apiKey,
+          model: this.runtime.config.brain.model,
+        });
+        const models = await client.listModels();
+        sendJson(res, 200, { models });
+        return;
+      }
+
+      if (method === "POST" && path === "/brain/reset") {
+        this.runtime.brain.resetHistory();
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (method === "POST" && path === "/events/webhook") {
+        const body = await readJsonBody(req);
+        const source = typeof body.source === "string" ? body.source : "webhook";
+        const summary =
+          typeof body.summary === "string" ? body.summary : JSON.stringify(body).slice(0, 800);
+        this.runtime.brain.enqueueExternalEvent(source, summary);
+        sendJson(res, 202, { accepted: true, source });
+        return;
+      }
+
+      // === Drivers ===
+      if (method === "GET" && path === "/drivers") {
+        const health = await this.runtime.router.probeAll();
+        sendJson(res, 200, { drivers: health });
+        return;
+      }
+
+      const clearCdMatch = /^\/drivers\/([^/]+)\/clear-cooldown$/.exec(path);
+      if (method === "POST" && clearCdMatch) {
+        const driverId = decodeURIComponent(clearCdMatch[1]);
+        this.runtime.ledger.clearDriverCooldown(driverId);
+        sendJson(res, 200, { ok: true, driverId });
+        return;
+      }
+
+      // === SSE Stream ===
+      if (method === "GET" && path === "/events/stream") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-cache",
+          Connection: "keep-alive",
+        });
+        this.sseClients.add(res);
+        for (const evt of this.runtime.bus.getRecent(40)) {
+          res.write(`event: ${evt.type}\ndata: ${JSON.stringify(evt)}\n\n`);
+        }
+        req.on("close", () => {
+          this.sseClients.delete(res);
+        });
+        return;
+      }
+
+      // === Tasks ===
+      if (method === "GET" && path === "/tasks") {
+        const tasks = this.runtime.ledger.listTasks(50);
+        sendJson(res, 200, { tasks, activeWorkers: this.runtime.brain.getActiveWorkers() });
+        return;
+      }
+
+      if (method === "POST" && path === "/tasks") {
+        const body = await readJsonBody(req);
+        if (typeof body.goal !== "string" || !body.goal.trim()) {
+          sendJson(res, 400, { error: "Field 'goal' is required" });
+          return;
+        }
+        const task = await this.runtime.orchestrator.createTask({
+          repoPath: typeof body.repoPath === "string" ? body.repoPath : this.runtime.repoPath,
+          goal: body.goal.trim(),
+          acceptanceCriteria: Array.isArray(body.acceptanceCriteria)
+            ? body.acceptanceCriteria.map(String)
+            : [],
+          verifyCommand: typeof body.verifyCommand === "string" ? body.verifyCommand : undefined,
+          baseBranch: typeof body.baseBranch === "string" ? body.baseBranch : undefined,
+        });
+        if (body.autoRun === true) {
+          void this.runtime.orchestrator
+            .runTask(task.id, {
+              driverId: typeof body.driverId === "string" ? body.driverId : undefined,
+            })
+            .catch(() => {});
+        }
+        sendJson(res, 201, { task });
+        return;
+      }
+
+      if (method === "POST" && path === "/tasks/cancel-all") {
+        const body = await readJsonBody(req);
+        const reason = typeof body.reason === "string" ? body.reason : "Emergency stop from Web UI";
+        const cancelledIds = await this.runtime.orchestrator.cancelAll(reason);
+        this.runtime.brain.clearAllActiveWorkers();
+        sendJson(res, 200, { ok: true, cancelledIds });
+        return;
+      }
+
+      const cancelMatch = /^\/tasks\/([^/]+)\/cancel$/.exec(path);
+      if (method === "POST" && cancelMatch) {
+        const taskId = decodeURIComponent(cancelMatch[1]);
+        const body = await readJsonBody(req);
+        const reason = typeof body.reason === "string" ? body.reason : "Cancelled by user";
+        const task = await this.runtime.orchestrator.cancelTask(taskId, reason);
+        this.runtime.brain.markWorkerStopped(taskId);
+        sendJson(res, 200, { ok: true, task });
+        return;
+      }
+
+      const taskMatch = /^\/tasks\/([^/]+)$/.exec(path);
+      if (method === "GET" && taskMatch) {
+        const task = this.runtime.ledger.getTask(decodeURIComponent(taskMatch[1]));
+        if (!task) {
+          sendJson(res, 404, { error: "Task not found" });
+          return;
+        }
+        sendJson(res, 200, { task });
+        return;
+      }
+
+      const diffMatch = /^\/tasks\/([^/]+)\/diff$/.exec(path);
+      if (method === "GET" && diffMatch) {
+        const task = this.runtime.ledger.getTask(decodeURIComponent(diffMatch[1]));
+        if (!task) {
+          sendJson(res, 404, { error: "Task not found" });
+          return;
+        }
+        const snapshot = await this.runtime.workspace.captureSnapshot(
+          task.worktreePath,
+          task.branchName,
+        );
+        sendJson(res, 200, { taskId: task.id, snapshot });
+        return;
+      }
+
+      const runMatch = /^\/tasks\/([^/]+)\/run$/.exec(path);
+      if (method === "POST" && runMatch) {
+        const taskId = decodeURIComponent(runMatch[1]);
+        const body = await readJsonBody(req);
+        if (body.async === true) {
+          void this.runtime.orchestrator
+            .runTask(taskId, {
+              driverId: typeof body.driverId === "string" ? body.driverId : undefined,
+            })
+            .catch(() => {});
+          sendJson(res, 202, { accepted: true, taskId });
+          return;
+        }
+        const task = await this.runtime.orchestrator.runTask(taskId, {
+          driverId: typeof body.driverId === "string" ? body.driverId : undefined,
+        });
+        sendJson(res, 200, { task });
+        return;
+      }
+
+      const handoffMatch = /^\/tasks\/([^/]+)\/handoff$/.exec(path);
+      if (method === "POST" && handoffMatch) {
+        const taskId = decodeURIComponent(handoffMatch[1]);
+        const body = await readJsonBody(req);
+        if (body.async === true) {
+          void this.runtime.orchestrator
+            .handoffTask(taskId, {
+              toDriver: typeof body.toDriver === "string" && body.toDriver ? body.toDriver : undefined,
+              nextStepInstruction:
+                typeof body.nextStepInstruction === "string" ? body.nextStepInstruction : undefined,
+              resumeImmediately: body.resumeImmediately !== false,
+            })
+            .catch(() => {});
+          sendJson(res, 202, { accepted: true, taskId });
+          return;
+        }
+        const result = await this.runtime.orchestrator.handoffTask(taskId, {
+          toDriver: typeof body.toDriver === "string" && body.toDriver ? body.toDriver : undefined,
+          nextStepInstruction:
+            typeof body.nextStepInstruction === "string" ? body.nextStepInstruction : undefined,
+          resumeImmediately: body.resumeImmediately !== false,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const verifyMatch = /^\/tasks\/([^/]+)\/verify$/.exec(path);
+      if (method === "POST" && verifyMatch) {
+        const taskId = decodeURIComponent(verifyMatch[1]);
+        const body = await readJsonBody(req);
+        const result = await this.runtime.orchestrator.verify(
+          taskId,
+          typeof body.command === "string" && body.command ? body.command : undefined,
+        );
+        sendJson(res, 200, { result });
+        return;
+      }
+
+      const reviewMatch = /^\/tasks\/([^/]+)\/review$/.exec(path);
+      if (method === "POST" && reviewMatch) {
+        const taskId = decodeURIComponent(reviewMatch[1]);
+        const body = await readJsonBody(req);
+        const task = await this.runtime.orchestrator.runCrossReview(taskId, {
+          reviewerDriver: typeof body.reviewerDriver === "string" ? body.reviewerDriver : undefined,
+          maxRounds: typeof body.maxRounds === "number" ? body.maxRounds : 2,
+        });
+        sendJson(res, 200, { task });
+        return;
+      }
+
+      const consultMatch = /^\/tasks\/([^/]+)\/consult$/.exec(path);
+      if (method === "POST" && consultMatch) {
+        const taskId = decodeURIComponent(consultMatch[1]);
+        const body = await readJsonBody(req);
+        if (typeof body.question !== "string" || !body.question.trim()) {
+          sendJson(res, 400, { error: "Field 'question' is required" });
+          return;
+        }
+        const consultation = await this.runtime.orchestrator.consult(taskId, {
+          driverId: typeof body.driverId === "string" && body.driverId ? body.driverId : undefined,
+          question: body.question.trim(),
+          includeDiff: body.includeDiff !== false,
+        });
+        sendJson(res, 200, { consultation });
+        return;
+      }
+
+      const autoMatch = /^\/tasks\/([^/]+)\/auto$/.exec(path);
+      if (method === "POST" && autoMatch) {
+        const taskId = decodeURIComponent(autoMatch[1]);
+        const body = await readJsonBody(req);
+        const result = await this.runtime.superRouter.runAutonomous(taskId, {
+          routerDriverId: typeof body.routerDriverId === "string" ? body.routerDriverId : undefined,
+          maxSteps: typeof body.maxSteps === "number" ? body.maxSteps : 8,
+        });
+        sendJson(res, 200, result);
+        return;
+      }
+
+      const resolveEscMatch = /^\/tasks\/([^/]+)\/escalations\/resolve$/.exec(path);
+      if (method === "POST" && resolveEscMatch) {
+        const taskId = decodeURIComponent(resolveEscMatch[1]);
+        const body = await readJsonBody(req);
+        if (typeof body.answer !== "string" || !body.answer.trim()) {
+          sendJson(res, 400, { error: "Field 'answer' is required" });
+          return;
+        }
+        const escalation = this.runtime.orchestrator.resolveEscalation(
+          taskId,
+          body.answer.trim(),
+          typeof body.escalationId === "string" ? body.escalationId : undefined,
+        );
+        if (body.notifyBrain !== false) {
+          this.runtime.brain.enqueueExternalEvent(
+            "human.escalation_resolved",
+            `Human resolved escalation on task ${taskId} ("${escalation.question}") with answer: "${escalation.answer}". Resume or dispatch next step as appropriate.`,
+          );
+        }
+        sendJson(res, 200, { escalation });
+        return;
+      }
+
+      const eventsMatch = /^\/tasks\/([^/]+)\/events$/.exec(path);
+      if (method === "GET" && eventsMatch) {
+        const taskId = decodeURIComponent(eventsMatch[1]);
+        const limit = Number(url.searchParams.get("limit") ?? 100);
+        const events = this.runtime.ledger.getTaskEvents(taskId, Number.isFinite(limit) ? limit : 100);
+        sendJson(res, 200, { events });
+        return;
+      }
+
+      if (method === "GET" && path === "/memory") {
+        const repoPath = url.searchParams.get("repoPath") ?? this.runtime.repoPath;
+        const entries = this.runtime.ledger.listMemory(repoPath, 50);
+        sendJson(res, 200, { entries });
+        return;
+      }
+
+      if (method === "POST" && path === "/memory") {
+        const body = await readJsonBody(req);
+        if (typeof body.key !== "string" || typeof body.content !== "string") {
+          sendJson(res, 400, { error: "Fields 'key' and 'content' are required" });
+          return;
+        }
+        const now = Date.now();
+        const entry = {
+          id: `mem_${randomUUID().slice(0, 8)}`,
+          repoPath: typeof body.repoPath === "string" ? body.repoPath : this.runtime.repoPath,
+          scope: (body.scope === "global" ? "global" : "repo") as "repo" | "global",
+          key: body.key,
+          content: body.content,
+          tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
+          authorDriver: typeof body.authorDriver === "string" ? body.authorDriver : "human",
+          createdAt: now,
+          updatedAt: now,
+        };
+        this.runtime.ledger.upsertMemory(entry);
+        sendJson(res, 201, { entry });
+        return;
+      }
+
+      sendJson(res, 404, { error: `Route not found: ${method} ${path}` });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      sendJson(res, 500, { error: message });
+    }
+  }
+}
+
+function serveStaticFile(res: ServerResponse, filePath: string, contentType: string): void {
+  if (!existsSync(filePath)) {
+    res.writeHead(404, { "Content-Type": "text/plain; charset=utf-8" });
+    res.end(`Asset not found: ${filePath}`);
+    return;
+  }
+  const content = readFileSync(filePath, "utf8");
+  res.writeHead(200, { "Content-Type": contentType });
+  res.end(content);
+}
+
+function sendJson(res: ServerResponse, status: number, data: unknown): void {
+  res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(data, null, 2));
+}
+
+async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of req) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  const raw = Buffer.concat(chunks).toString("utf8").trim();
+  if (!raw) return {};
+  return JSON.parse(raw) as Record<string, unknown>;
+}
