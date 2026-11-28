@@ -244,6 +244,12 @@ export function extractVerificationExcerpt(v: VerificationResult, maxChars = 220
   return `${combined.slice(0, headChars)}\n... (omitted ${combined.length - headChars - tailChars} chars) ...\n${combined.slice(-tailChars)}`;
 }
 
+function buildLanguageRule(text: string): string {
+  return /[\u4e00-\u9fff]/.test(text)
+    ? "- **Output Language**: The task goal is in Chinese — write ALL progress commentary, explanations, and your final summary in clear, natural **Simplified Chinese** (keep code identifiers, file paths, and commands as-is)."
+    : "- **Output Language**: Match the exact language used in the task goal for all commentary and your final summary.";
+}
+
 export function renderInitialPrompt(task: TaskLedger, role: AgentRole, repoMemory: MemoryEntry[]): string {
   const sections: string[] = [
     `# Kovra Task Assignment (${task.id})`,
@@ -280,6 +286,7 @@ export function renderInitialPrompt(task: TaskLedger, role: AgentRole, repoMemor
       : `- OS: ${process.platform} — keep commands minimal and portable.`,
     "",
     "## Kovra Collaboration Protocol",
+    buildLanguageRule(task.goal),
     "- Stay scoped to the goal and keep edits clean inside the assigned workspace.",
     "- When you make an important architectural decision, emit a line: `[KOVRA_DECISION: <concise decision>]`.",
     "- If an approach fails and should not be retried by future agents, emit: `[KOVRA_DEAD_END: <approach> | <why it failed>]`.",
@@ -385,6 +392,7 @@ export function renderHandoffPrompt(pack: HandoffPack, role: AgentRole, roleInst
   sections.push(
     "",
     "## Kovra Collaboration Protocol",
+    buildLanguageRule(`${pack.goal}\n${roleInstruction ?? ""}\n${pack.nextStepInstruction}`),
     "- Pick up directly from the current files on disk; do NOT revert valid progress made by the previous agent.",
     "- Emit `[KOVRA_DECISION: <summary>]` for key choices and `[KOVRA_DEAD_END: <approach> | <reason>]` for failed attempts.",
   );

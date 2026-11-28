@@ -1107,6 +1107,7 @@ export class KovraOrchestrator {
         ? await this.workspace.captureSnapshot(task.worktreePath, task.branchName)
         : undefined;
 
+    const useChinese = /[\u4e00-\u9fff]/.test(`${task.goal}\n${options.question}`);
     const promptParts = [
       `# Kovra Peer Consultation (Read-Only)`,
       `Task Goal: ${task.goal}`,
@@ -1114,7 +1115,11 @@ export class KovraOrchestrator {
       `## Question from Peer/Router`,
       options.question,
       "",
-      `Instructions: Do NOT modify files. Provide concise, concrete, high-signal technical advice.`,
+      `Instructions: Do NOT modify files. Provide concise, concrete, high-signal technical advice. ${
+        useChinese
+          ? "Write your entire response in clear Simplified Chinese (keep code identifiers and paths as-is)."
+          : "Respond in the same language as the question."
+      }`,
     ];
 
     if (snapshot && (snapshot.changedFiles.length > 0 || snapshot.diffExcerpt)) {
