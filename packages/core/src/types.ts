@@ -121,6 +121,8 @@ export interface HandoffPack {
   repoMemory: string[];
   workspaceSnapshot: WorkspaceSnapshot;
   nextStepInstruction: string;
+  /** High-signal LLM-synthesized semantic summary (Handoff 2.0), when available. */
+  semanticSummary?: string;
 }
 
 export interface RunUsage {
@@ -141,6 +143,39 @@ export interface RunRecord {
   errorMessage?: string;
   usage: RunUsage;
   handoffInId?: string;
+  /** Hidden Git ref (`refs/kovra/checkpoints/<taskId>/<runId>-base`) captured before the run started. */
+  baseCheckpointRef?: string;
+  /** Hidden Git ref (`refs/kovra/checkpoints/<taskId>/<runId>`) captured after the run ended. */
+  checkpointRef?: string;
+  /** Git tree SHA of the post-run workspace snapshot (used for O(1) oscillation detection). */
+  checkpointTreeSha?: string;
+  /** Objective verification pass/fail outcome recorded after this run, if verification ran. */
+  verifiedOk?: boolean;
+}
+
+export interface CheckpointCaptureResult {
+  ok: boolean;
+  ref?: string;
+  commitSha?: string;
+  treeSha?: string;
+  error?: string;
+}
+
+export interface RunDiffResult {
+  ok: boolean;
+  fromRef: string;
+  toRef: string;
+  changedFiles: string[];
+  diffStat: string;
+  diffExcerpt: string;
+  error?: string;
+}
+
+export interface BrainCompactionState {
+  rollingSummary: string;
+  compactedUpToSeq: number;
+  compactedCount: number;
+  updatedAt: number;
 }
 
 export interface EscalationEntry {
@@ -329,6 +364,22 @@ export interface WorkspaceAdapter {
     error?: string;
   }>;
   abortMergeInWorktree(worktreePath: string): Promise<void>;
+  captureCheckpoint(options: {
+    worktreePath: string;
+    taskId: string;
+    checkpointName: string;
+    message?: string;
+  }): Promise<CheckpointCaptureResult>;
+  diffCheckpoints(
+    worktreePath: string,
+    fromRef: string,
+    toRef: string,
+    maxChars?: number,
+  ): Promise<RunDiffResult>;
+  restoreCheckpoint(
+    worktreePath: string,
+    checkpointRef: string,
+  ): Promise<{ ok: boolean; error?: string }>;
   removeWorktree(repoPath: string, worktreePath: string, branchName?: string): Promise<void>;
 }
 
@@ -359,6 +410,8 @@ export interface KovraSystemEvent {
     | "run.started"
     | "run.event"
     | "run.finished"
+    | "checkpoint.captured"
+    | "checkpoint.reverted"
     | "handoff.compiled"
     | "handoff.triggered"
     | "consult.started"
@@ -369,6 +422,7 @@ export interface KovraSystemEvent {
     | "brain.status"
     | "brain.message"
     | "brain.tool_call"
+    | "brain.compacted"
     | "brain.error"
     | "trigger.fired"
     | "notification.sent"
@@ -450,6 +504,10 @@ export interface WatchdogConfig {
   stallTimeoutMs: number;
   loopThreshold: number;
   defaultCooldownSec: number;
+  /** Number of identical (tool+args -> output) cycles before declaring stagnation (default 3). */
+  repeatActionThreshold?: number;
+  /** Number of consecutive prose/thinking events with zero tool progress before flagging idle spin (default 6). */
+  monologueThreshold?: number;
 }
 
 export interface NotificationConfig {

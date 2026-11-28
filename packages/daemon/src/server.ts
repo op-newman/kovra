@@ -142,6 +142,7 @@ export class KovraDaemonServer {
       if (method === "GET" && path === "/brain/state") {
         sendJson(res, 200, {
           config: this.runtime.brain.getConfigSummary(),
+          compaction: this.runtime.brain.getCompactionState() ?? null,
           activeWorkers: this.runtime.brain.getActiveWorkers(),
           messages: this.runtime.brain.getHistory(80),
           repoPath: this.runtime.repoPath,
@@ -526,6 +527,32 @@ export class KovraDaemonServer {
         return;
       }
 
+      const runDiffMatch = /^\/tasks\/([^/]+)\/runs\/([^/]+)\/diff$/.exec(path);
+      if (method === "GET" && runDiffMatch) {
+        const taskId = decodeURIComponent(runDiffMatch[1]);
+        const runId = decodeURIComponent(runDiffMatch[2]);
+        const diff = await this.runtime.orchestrator.getRunDiff(taskId, runId);
+        sendJson(res, 200, { taskId, runId, diff });
+        return;
+      }
+
+      const rollbackMatch = /^\/tasks\/([^/]+)\/rollback$/.exec(path);
+      if (method === "POST" && rollbackMatch) {
+        const taskId = decodeURIComponent(rollbackMatch[1]);
+        const body = await readJsonBody(req);
+        if (typeof body.targetRunId !== "string" || !body.targetRunId.trim()) {
+          sendJson(res, 400, { error: "Field 'targetRunId' is required" });
+          return;
+        }
+        const resObj = await this.runtime.orchestrator.rollbackToRun(taskId, body.targetRunId.trim(), {
+          mode: body.mode === "before" ? "before" : "after",
+          reason: typeof body.reason === "string" ? body.reason : undefined,
+          recordDeadEnd: body.recordDeadEnd !== false,
+        });
+        sendJson(res, 200, { ok: true, ...resObj });
+        return;
+      }
+
       const diffMatch = /^\/tasks\/([^/]+)\/diff$/.exec(path);
       if (method === "GET" && diffMatch) {
         const task = this.runtime.ledger.getTask(decodeURIComponent(diffMatch[1]));
@@ -719,6 +746,7 @@ export class KovraDaemonServer {
       const message = err instanceof Error ? err.message : String(err);
       if (
         /^Task not found\b/i.test(message) ||
+        /^Run not found\b/i.test(message) ||
         /^DAG parent task not found\b/i.test(message) ||
         /^Trigger not found\b/i.test(message) ||
         /^No open escalation found\b/i.test(message)
@@ -733,12 +761,18 @@ export class KovraDaemonServer {
       if (
         /^Cannot merge active task\b/i.test(message) ||
         /^Cannot merge DAG parent\b/i.test(message) ||
+        /^Cannot rollback active task\b/i.test(message) ||
         /^Merge blocked by verification gate\b/i.test(message)
       ) {
         sendJson(res, 409, { error: message });
         return;
       }
-      if (/^Unknown driver\b/i.test(message) || /^No verification command\b/i.test(message) || /^Trigger kind\b/i.test(message)) {
+      if (
+        /^Unknown driver\b/i.test(message) ||
+        /^No verification command\b/i.test(message) ||
+        /^No (after|before) checkpoint ref\b/i.test(message) ||
+        /^Trigger kind\b/i.test(message)
+      ) {
         sendJson(res, 400, { error: message });
         return;
       }

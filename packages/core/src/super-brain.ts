@@ -9,7 +9,13 @@ import {
   type OpenAiToolDefinition,
 } from "./openai-client.ts";
 import type { KovraOrchestrator } from "./orchestrator.ts";
-import type { AgentRole, BrainConfig, BrainMessageRecord, TaskLedger } from "./types.ts";
+import type {
+  AgentRole,
+  BrainCompactionState,
+  BrainConfig,
+  BrainMessageRecord,
+  TaskLedger,
+} from "./types.ts";
 
 export interface BrainToolExecution {
   tool: string;
@@ -265,6 +271,44 @@ const BRAIN_TOOLS: OpenAiToolDefinition[] = [
   {
     type: "function",
     function: {
+      name: "get_run_diff",
+      description:
+        "Inspect the exact workspace diff produced by a single worker run using Kovra's hidden Git checkpoints.",
+      parameters: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          runId: { type: "string", description: "Optional specific run id; defaults to latest run." },
+        },
+        required: ["taskId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "rollback_task_checkpoint",
+      description:
+        "Restore a task's worktree back to a healthy earlier run's hidden Git checkpoint (without polluting git history) and record discarded later runs as dead-ends so the next worker starts from a clean state.",
+      parameters: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          targetRunId: { type: "string", description: "Run ID whose checkpoint should be restored." },
+          mode: {
+            type: "string",
+            enum: ["after", "before"],
+            description: "'after' restores the state right after targetRunId finished (default); 'before' restores state right before targetRunId started.",
+          },
+          reason: { type: "string", description: "Why the later attempt is being rolled back." },
+        },
+        required: ["taskId", "targetRunId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "clear_driver_cooldown",
       description: "Clear an active rate-limit cooldown for a driver when the user asks to retry it.",
       parameters: {
@@ -333,6 +377,10 @@ export class KovraSuperBrain {
 
   getHistory(limit = 60): BrainMessageRecord[] {
     return this.orchestrator.ledger.listBrainMessages(limit);
+  }
+
+  getCompactionState(): BrainCompactionState | undefined {
+    return this.orchestrator.ledger.getBrainMeta<BrainCompactionState>("rolling_compaction");
   }
 
   resetHistory(): void {
@@ -438,20 +486,18 @@ export class KovraSuperBrain {
         data: userRecord as unknown as Record<string, unknown>,
       });
 
-      const systemPrompt = await this.buildSystemPrompt();
-      const historyRecords = this.orchestrator.ledger.listBrainMessages(
-        this.config.autoCompactThreshold ?? 40,
-      );
+      const completer = this.getCompleter();
+      const { compaction, recentMessages } = await this.loadCompactedContext(completer);
+      const systemPrompt = await this.buildSystemPrompt(compaction);
 
       const messages: OpenAiChatMessage[] = [
         { role: "system", content: systemPrompt },
-        ...historyRecords.map((m): OpenAiChatMessage => ({
+        ...recentMessages.map((m): OpenAiChatMessage => ({
           role: m.role === "assistant" ? "assistant" : "user",
           content: m.role === "system_event" ? `[SYSTEM EVENT]\n${m.content}` : m.content,
         })),
       ];
 
-      const completer = this.getCompleter();
       const toolExecutions: BrainToolExecution[] = [];
       let finalReply = "";
       let usedModel: string | undefined = this.config.model;
@@ -828,6 +874,32 @@ export class KovraSuperBrain {
         return { tool: name, args, ok: true, result: entry };
       }
 
+      if (name === "get_run_diff") {
+        const taskId = String(args.taskId ?? "");
+        const runId = typeof args.runId === "string" && args.runId ? args.runId : undefined;
+        const diff = await this.orchestrator.getRunDiff(taskId, runId);
+        return { tool: name, args, ok: diff.ok, result: diff };
+      }
+
+      if (name === "rollback_task_checkpoint") {
+        const taskId = String(args.taskId ?? "");
+        const targetRunId = String(args.targetRunId ?? "");
+        const mode = args.mode === "before" ? "before" : "after";
+        const reason = typeof args.reason === "string" ? args.reason : undefined;
+        const res = await this.orchestrator.rollbackToRun(taskId, targetRunId, { mode, reason });
+        return {
+          tool: name,
+          args,
+          ok: true,
+          result: {
+            taskId: res.task.id,
+            status: res.task.status,
+            restoredRef: res.restoredRef,
+            discardedRunIds: res.discardedRunIds,
+          },
+        };
+      }
+
       if (name === "clear_driver_cooldown") {
         const driverId = String(args.driverId ?? "");
         this.orchestrator.ledger.clearDriverCooldown(driverId);
@@ -964,7 +1036,97 @@ export class KovraSuperBrain {
       });
   }
 
-  private async buildSystemPrompt(): Promise<string> {
+  /**
+   * Rolling Context Compaction: folds older conversation history beyond `autoCompactThreshold`
+   * into a durable rolling summary stored in SQLite (`brain_meta`), keeping prompt size bounded
+   * without ever losing early user goals, architectural constraints, or task context.
+   */
+  private async loadCompactedContext(completer: BrainChatCompleter): Promise<{
+    compaction?: BrainCompactionState;
+    recentMessages: BrainMessageRecord[];
+  }> {
+    const threshold = Math.max(6, this.config.autoCompactThreshold ?? 40);
+    const keepRecent = Math.max(4, Math.floor(threshold / 2));
+    let compaction = this.getCompactionState();
+    const uncompacted = this.orchestrator.ledger.listBrainMessagesAfterSeq(
+      compaction?.compactedUpToSeq ?? 0,
+      300,
+    );
+
+    if (uncompacted.length <= threshold) {
+      return { compaction, recentMessages: uncompacted };
+    }
+
+    const toCompact = uncompacted.slice(0, uncompacted.length - keepRecent);
+    const recentMessages = uncompacted.slice(uncompacted.length - keepRecent);
+    if (toCompact.length === 0) {
+      return { compaction, recentMessages };
+    }
+
+    const transcript = toCompact
+      .map((m) => `[${m.role}] ${m.content.slice(0, 600)}`)
+      .join("\n");
+
+    let nextSummary = "";
+    try {
+      const res = await completer({
+        tools: [],
+        messages: [
+          {
+            role: "system",
+            content:
+              "You are compacting earlier Super-Agent orchestrator conversation history into a concise durable working memory. " +
+              "Preserve all user goals, explicit constraints/preferences, active task IDs, key architectural decisions, and unresolved blockers. " +
+              "Keep it under 12 bullet points.",
+          },
+          {
+            role: "user",
+            content:
+              (compaction?.rollingSummary
+                ? `Previous rolling summary:\n${compaction.rollingSummary}\n\n`
+                : "") + `New messages to fold in (${toCompact.length}):\n${transcript}`,
+          },
+        ],
+      });
+      nextSummary = (res.message.content ?? "").trim();
+    } catch {
+      // Deterministic fallback below so compaction never blocks or drops early constraints.
+    }
+
+    if (!nextSummary) {
+      const fallbackLines = toCompact
+        .filter((m) => m.role === "user" || m.role === "assistant")
+        .slice(-12)
+        .map((m) => `- [${m.role}] ${m.content.replace(/\s+/g, " ").slice(0, 180)}`);
+      nextSummary = [compaction?.rollingSummary ?? "", ...fallbackLines]
+        .filter(Boolean)
+        .join("\n")
+        .slice(-2400);
+    }
+
+    const nextState: BrainCompactionState = {
+      rollingSummary: nextSummary.slice(0, 3200),
+      compactedUpToSeq: toCompact[toCompact.length - 1].seq,
+      compactedCount: (compaction?.compactedCount ?? 0) + toCompact.length,
+      updatedAt: Date.now(),
+    };
+    this.orchestrator.ledger.setBrainMeta("rolling_compaction", nextState);
+    this.orchestrator.bus.emit({
+      type: "brain.compacted",
+      timestamp: nextState.updatedAt,
+      data: {
+        foldedMessages: toCompact.length,
+        totalCompacted: nextState.compactedCount,
+        compactedUpToSeq: nextState.compactedUpToSeq,
+        summaryChars: nextState.rollingSummary.length,
+      },
+    });
+    compaction = nextState;
+
+    return { compaction, recentMessages };
+  }
+
+  private async buildSystemPrompt(compaction?: BrainCompactionState): Promise<string> {
     const drivers = await this.orchestrator.router.probeAll();
     const tasks = this.orchestrator.ledger.listTasks(12);
     const memory = this.orchestrator.ledger.listMemory(this.repoPath, 10);
@@ -1022,7 +1184,7 @@ ${taskLines}
 ### Shared Long-Term Memory
 ${memLines}
 
-${playbook ? `### Playbook (Soft Guidelines)\n${playbook}\n` : ""}`;
+${compaction?.rollingSummary ? `### Compacted Earlier Conversation Memory (${compaction.compactedCount} messages folded)\n${compaction.rollingSummary}\n\n` : ""}${playbook ? `### Playbook (Soft Guidelines)\n${playbook}\n` : ""}`;
   }
 
   private loadPlaybook(): string {

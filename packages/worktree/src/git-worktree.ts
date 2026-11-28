@@ -1,10 +1,14 @@
 import { execFile, spawn } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type {
   BranchIntegrationResult,
+  CheckpointCaptureResult,
   MergeResult,
+  RunDiffResult,
   VerificationResult,
   WorkspaceAdapter,
   WorkspaceSnapshot,
@@ -18,12 +22,17 @@ export interface GitWorktreeManagerOptions {
   maxDiffChars?: number;
 }
 
-async function runGit(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+async function runGit(
+  cwd: string,
+  args: string[],
+  envOverrides?: Record<string, string>,
+): Promise<{ ok: boolean; stdout: string; stderr: string }> {
   try {
     const { stdout, stderr } = await execFileAsync("git", args, {
       cwd,
       maxBuffer: 8 * 1024 * 1024,
       windowsHide: true,
+      env: envOverrides ? { ...process.env, ...envOverrides } : process.env,
     });
     return { ok: true, stdout: stdout ?? "", stderr: stderr ?? "" };
   } catch (err) {
@@ -659,6 +668,204 @@ export class GitWorktreeManager implements WorkspaceAdapter {
     await runGit(absWt, ["merge", "--abort"]);
   }
 
+  /**
+   * Captures a zero-pollution workspace checkpoint using a private temporary Git index
+   * and a hidden Git ref (`refs/kovra/checkpoints/<taskId>/<checkpointName>`).
+   * Never mutates `HEAD`, the active branch history, or the user's staging index.
+   */
+  async captureCheckpoint(options: {
+    worktreePath: string;
+    taskId: string;
+    checkpointName: string;
+    message?: string;
+  }): Promise<CheckpointCaptureResult> {
+    const absWt = resolve(options.worktreePath);
+    if (!existsSync(absWt)) {
+      return { ok: false, error: `Worktree does not exist: ${absWt}` };
+    }
+    const gitCheck = await runGit(absWt, ["rev-parse", "--is-inside-work-tree"]);
+    if (!gitCheck.ok || gitCheck.stdout.trim() !== "true") {
+      return { ok: false, error: "Workspace is not a Git repository" };
+    }
+
+    const headRes = await runGit(absWt, ["rev-parse", "--verify", "HEAD"]);
+    const parentSha = headRes.ok ? headRes.stdout.trim() : undefined;
+    const safeTask = options.taskId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const safeName = options.checkpointName.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const ref = `refs/kovra/checkpoints/${safeTask}/${safeName}`;
+
+    // Fast path: if worktree has zero uncommitted/untracked changes (ignoring .kovra),
+    // point the hidden checkpoint ref straight at HEAD without touching a temporary index.
+    if (parentSha) {
+      const statusRes = await runGit(absWt, ["status", "--porcelain"]);
+      const dirtyLines = statusRes.stdout
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter((l) => l.length > 0 && !l.endsWith(".kovra") && !l.includes(".kovra/"));
+      if (dirtyLines.length === 0) {
+        const [treeRes, refRes] = await Promise.all([
+          runGit(absWt, ["rev-parse", "HEAD^{tree}"]),
+          runGit(absWt, ["update-ref", ref, parentSha]),
+        ]);
+        if (refRes.ok && treeRes.ok) {
+          return {
+            ok: true,
+            ref,
+            commitSha: parentSha,
+            treeSha: treeRes.stdout.trim(),
+          };
+        }
+      }
+    }
+
+    const tempIndexPath = join(tmpdir(), `kovra-idx-${randomUUID().slice(0, 12)}`);
+    const env = { GIT_INDEX_FILE: tempIndexPath };
+
+    try {
+      if (parentSha) {
+        await runGit(absWt, ["read-tree", parentSha], env);
+      }
+      const addRes = await runGit(absWt, ["add", "-A"], env);
+      if (!addRes.ok) {
+        return { ok: false, error: `Failed to snapshot worktree into private index: ${addRes.stderr}` };
+      }
+      // Always exclude internal .kovra metadata from snapshots even if unignored.
+      await runGit(absWt, ["rm", "-rf", "--cached", "--ignore-unmatch", ".kovra"], env);
+
+      const treeRes = await runGit(absWt, ["write-tree"], env);
+      if (!treeRes.ok || !treeRes.stdout.trim()) {
+        return { ok: false, error: `git write-tree failed: ${treeRes.stderr}` };
+      }
+      const treeSha = treeRes.stdout.trim();
+
+      const commitArgs = [
+        "-c",
+        "user.name=Kovra",
+        "-c",
+        "user.email=kovra@local",
+        "commit-tree",
+        treeSha,
+        ...(parentSha ? ["-p", parentSha] : []),
+        "-m",
+        options.message ?? `kovra checkpoint ${options.taskId}/${options.checkpointName}`,
+      ];
+      const commitRes = await runGit(absWt, commitArgs);
+      if (!commitRes.ok || !commitRes.stdout.trim()) {
+        return { ok: false, error: `git commit-tree failed: ${commitRes.stderr}` };
+      }
+      const commitSha = commitRes.stdout.trim();
+
+      const refRes = await runGit(absWt, ["update-ref", ref, commitSha]);
+      if (!refRes.ok) {
+        return { ok: false, error: `git update-ref failed: ${refRes.stderr}` };
+      }
+
+      return { ok: true, ref, commitSha, treeSha };
+    } finally {
+      try {
+        if (existsSync(tempIndexPath)) unlinkSync(tempIndexPath);
+      } catch {
+        // best-effort temp index cleanup
+      }
+    }
+  }
+
+  /**
+   * Computes exact per-run diff between two hidden checkpoint refs (or any two Git refs).
+   */
+  async diffCheckpoints(
+    worktreePath: string,
+    fromRef: string,
+    toRef: string,
+    maxChars = this.maxDiffChars,
+  ): Promise<RunDiffResult> {
+    const absWt = resolve(worktreePath);
+    if (!existsSync(absWt)) {
+      return {
+        ok: false,
+        fromRef,
+        toRef,
+        changedFiles: [],
+        diffStat: "",
+        diffExcerpt: "",
+        error: `Worktree does not exist: ${absWt}`,
+      };
+    }
+
+    const [namesRes, statRes, diffRes] = await Promise.all([
+      runGit(absWt, ["diff", "--name-only", fromRef, toRef]),
+      runGit(absWt, ["diff", "--stat", fromRef, toRef]),
+      runGit(absWt, ["diff", fromRef, toRef]),
+    ]);
+
+    if (!diffRes.ok) {
+      return {
+        ok: false,
+        fromRef,
+        toRef,
+        changedFiles: [],
+        diffStat: "",
+        diffExcerpt: "",
+        error: diffRes.stderr || `Failed to diff ${fromRef}..${toRef}`,
+      };
+    }
+
+    const changedFiles = namesRes.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const rawDiff = diffRes.stdout.trim();
+    const diffExcerpt =
+      rawDiff.length > maxChars
+        ? `${rawDiff.slice(0, maxChars)}\n... (truncated ${rawDiff.length - maxChars} chars)`
+        : rawDiff;
+
+    return {
+      ok: true,
+      fromRef,
+      toRef,
+      changedFiles,
+      diffStat: statRes.stdout.trim(),
+      diffExcerpt,
+    };
+  }
+
+  /**
+   * Restores a worktree's files to match a hidden checkpoint ref EXACTLY (handling additions,
+   * modifications, deletions, and untracked files) without altering `HEAD` commit history.
+   */
+  async restoreCheckpoint(
+    worktreePath: string,
+    checkpointRef: string,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const absWt = resolve(worktreePath);
+    if (!existsSync(absWt)) {
+      return { ok: false, error: `Worktree does not exist: ${absWt}` };
+    }
+
+    const verifyRef = await runGit(absWt, ["rev-parse", "--verify", checkpointRef]);
+    if (!verifyRef.ok) {
+      return { ok: false, error: `Checkpoint ref not found: ${checkpointRef}` };
+    }
+
+    // 1. Make working directory + index match the checkpoint tree exactly (handles adds, edits, deletes).
+    const readTreeRes = await runGit(absWt, ["read-tree", "--reset", "-u", checkpointRef]);
+    if (!readTreeRes.ok) {
+      return { ok: false, error: `Failed to restore checkpoint tree: ${readTreeRes.stderr}` };
+    }
+
+    // 2. Remove any untracked files created after the checkpoint (preserving .kovra).
+    await runGit(absWt, ["clean", "-fd", "-e", ".kovra"]);
+
+    // 3. Reset index back to HEAD without modifying restored files, so `git diff` reflects checkpoint vs HEAD.
+    const headCheck = await runGit(absWt, ["rev-parse", "--verify", "HEAD"]);
+    if (headCheck.ok) {
+      await runGit(absWt, ["reset", "--mixed", "HEAD"]);
+    }
+
+    return { ok: true };
+  }
+
   async removeWorktree(repoPath: string, worktreePath: string, branchName?: string): Promise<void> {
     const absRepo = resolve(repoPath);
     const absWt = resolve(worktreePath);
@@ -668,6 +875,21 @@ export class GitWorktreeManager implements WorkspaceAdapter {
     }
     if (branchName && branchName.startsWith("kovra/")) {
       await runGit(absRepo, ["branch", "-D", branchName]);
+      // Clean up any hidden checkpoint refs belonging to this taskId.
+      const taskId = branchName.slice("kovra/".length).replace(/[^a-zA-Z0-9._-]/g, "_");
+      const refsRes = await runGit(absRepo, [
+        "for-each-ref",
+        "--format=%(refname)",
+        `refs/kovra/checkpoints/${taskId}/`,
+      ]);
+      if (refsRes.ok) {
+        for (const ref of refsRes.stdout
+          .split(/\r?\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)) {
+          await runGit(absRepo, ["update-ref", "-d", ref]);
+        }
+      }
     }
   }
 }

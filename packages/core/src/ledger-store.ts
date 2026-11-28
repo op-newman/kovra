@@ -56,6 +56,10 @@ interface RunRow {
   error_message: string | null;
   usage_json: string;
   handoff_in_id: string | null;
+  base_checkpoint_ref: string | null;
+  checkpoint_ref: string | null;
+  checkpoint_tree_sha: string | null;
+  verified_ok: number | null;
 }
 
 interface DecisionRow {
@@ -213,7 +217,11 @@ export class LedgerStore {
         summary TEXT,
         error_message TEXT,
         usage_json TEXT NOT NULL,
-        handoff_in_id TEXT
+        handoff_in_id TEXT,
+        base_checkpoint_ref TEXT,
+        checkpoint_ref TEXT,
+        checkpoint_tree_sha TEXT,
+        verified_ok INTEGER
       );
 
       CREATE TABLE IF NOT EXISTS decisions (
@@ -308,6 +316,12 @@ export class LedgerStore {
         created_at INTEGER NOT NULL
       );
 
+      CREATE TABLE IF NOT EXISTS brain_meta (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS triggers (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -332,6 +346,10 @@ export class LedgerStore {
     this.ensureColumn("tasks", "max_parallel", "INTEGER");
     this.ensureColumn("tasks", "integrated_at", "INTEGER");
     this.ensureColumn("tasks", "integration_commit", "TEXT");
+    this.ensureColumn("runs", "base_checkpoint_ref", "TEXT");
+    this.ensureColumn("runs", "checkpoint_ref", "TEXT");
+    this.ensureColumn("runs", "checkpoint_tree_sha", "TEXT");
+    this.ensureColumn("runs", "verified_ok", "INTEGER");
     this.db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id);");
   }
 
@@ -484,8 +502,9 @@ export class LedgerStore {
       .prepare(`
         INSERT INTO runs (
           id, task_id, driver_id, role, status, started_at, ended_at,
-          summary, error_message, usage_json, handoff_in_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          summary, error_message, usage_json, handoff_in_id,
+          base_checkpoint_ref, checkpoint_ref, checkpoint_tree_sha, verified_ok
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `)
       .run(
         run.id,
@@ -499,6 +518,10 @@ export class LedgerStore {
         run.errorMessage ?? null,
         JSON.stringify(run.usage),
         run.handoffInId ?? null,
+        run.baseCheckpointRef ?? null,
+        run.checkpointRef ?? null,
+        run.checkpointTreeSha ?? null,
+        run.verifiedOk === undefined ? null : run.verifiedOk ? 1 : 0,
       );
   }
 
@@ -506,7 +529,8 @@ export class LedgerStore {
     this.db
       .prepare(`
         UPDATE runs
-        SET status = ?, ended_at = ?, summary = ?, error_message = ?, usage_json = ?
+        SET status = ?, ended_at = ?, summary = ?, error_message = ?, usage_json = ?,
+            base_checkpoint_ref = ?, checkpoint_ref = ?, checkpoint_tree_sha = ?, verified_ok = ?
         WHERE id = ?
       `)
       .run(
@@ -515,6 +539,10 @@ export class LedgerStore {
         run.summary ?? null,
         run.errorMessage ?? null,
         JSON.stringify(run.usage),
+        run.baseCheckpointRef ?? null,
+        run.checkpointRef ?? null,
+        run.checkpointTreeSha ?? null,
+        run.verifiedOk === undefined ? null : run.verifiedOk ? 1 : 0,
         run.id,
       );
   }
@@ -850,8 +878,60 @@ export class LedgerStore {
     }));
   }
 
+  listBrainMessagesAfterSeq(afterSeq: number, limit = 200): Array<BrainMessageRecord & { seq: number }> {
+    const rows = this.db
+      .prepare(`
+        SELECT * FROM brain_messages
+        WHERE seq > ?
+        ORDER BY seq ASC
+        LIMIT ?
+      `)
+      .all(afterSeq, limit) as unknown as BrainMessageRow[];
+    return rows.map((row) => ({
+      seq: row.seq,
+      id: row.id,
+      role: row.role as BrainMessageRecord["role"],
+      content: row.content,
+      toolCalls: row.tool_calls_json ? (JSON.parse(row.tool_calls_json) as unknown[]) : undefined,
+      createdAt: row.created_at,
+    }));
+  }
+
+  getBrainMeta<T>(key: string): T | undefined {
+    const row = this.db
+      .prepare("SELECT value_json FROM brain_meta WHERE key = ?")
+      .get(key) as { value_json: string } | undefined;
+    if (!row) return undefined;
+    try {
+      return JSON.parse(row.value_json) as T;
+    } catch {
+      return undefined;
+    }
+  }
+
+  setBrainMeta(key: string, value: unknown): void {
+    this.db
+      .prepare(`
+        INSERT INTO brain_meta (key, value_json, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET
+          value_json = excluded.value_json,
+          updated_at = excluded.updated_at
+      `)
+      .run(key, JSON.stringify(value), Date.now());
+  }
+
+  clearBrainMeta(key?: string): void {
+    if (key) {
+      this.db.prepare("DELETE FROM brain_meta WHERE key = ?").run(key);
+    } else {
+      this.db.prepare("DELETE FROM brain_meta").run();
+    }
+  }
+
   clearBrainMessages(): void {
     this.db.prepare("DELETE FROM brain_messages").run();
+    this.clearBrainMeta("rolling_compaction");
   }
 
   upsertTrigger(trigger: TriggerRecord): void {
@@ -950,6 +1030,10 @@ export class LedgerStore {
       errorMessage: r.error_message ?? undefined,
       usage: JSON.parse(r.usage_json) as RunRecord["usage"],
       handoffInId: r.handoff_in_id ?? undefined,
+      baseCheckpointRef: r.base_checkpoint_ref ?? undefined,
+      checkpointRef: r.checkpoint_ref ?? undefined,
+      checkpointTreeSha: r.checkpoint_tree_sha ?? undefined,
+      verifiedOk: r.verified_ok === null || r.verified_ok === undefined ? undefined : r.verified_ok === 1,
     }));
 
     const decisions = (

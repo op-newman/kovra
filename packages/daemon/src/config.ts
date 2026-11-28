@@ -1,12 +1,14 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import {
+  createLlmHandoffSummarizer,
   DriverRouter,
   EventBus,
   HandoffCompiler,
   KovraOrchestrator,
   KovraSuperBrain,
   LedgerStore,
+  OpenAiCompatibleClient,
   SuperAgentRouter,
   type AgentDriver,
   type BrainChatCompleter,
@@ -192,7 +194,23 @@ export function createKovraRuntime(options: CreateRuntimeOptions = {}): KovraRun
     useIsolatedWorktree: options.useIsolatedWorktree ?? true,
   });
   const bus = new EventBus(1000);
-  const handoffCompiler = new HandoffCompiler();
+  const handoffCompiler = new HandoffCompiler(
+    createLlmHandoffSummarizer(() => {
+      if (options.brainCompleter) {
+        return options.brainCompleter;
+      }
+      if (config.brain.enabled && config.brain.baseUrl && config.brain.apiKey && config.brain.model) {
+        const client = new OpenAiCompatibleClient({
+          baseUrl: config.brain.baseUrl,
+          apiKey: config.brain.apiKey,
+          model: config.brain.model,
+          timeoutMs: 15_000,
+        });
+        return (params) => client.chatCompletion(params);
+      }
+      return undefined;
+    }),
+  );
 
   const orchestrator = new KovraOrchestrator({
     ledger,

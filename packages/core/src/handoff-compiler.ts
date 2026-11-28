@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import type { OpenAiChatMessage, OpenAiChatResponse, OpenAiToolDefinition } from "./openai-client.ts";
 import type {
   AgentRole,
   HandoffPack,
@@ -6,6 +7,7 @@ import type {
   MemoryEntry,
   StoredEvent,
   TaskLedger,
+  VerificationResult,
   WorkspaceSnapshot,
 } from "./types.ts";
 
@@ -21,7 +23,113 @@ export interface CompileHandoffInput {
   extraNotes?: string;
 }
 
-export type HandoffSummarizer = (input: CompileHandoffInput, draft: HandoffPack) => Promise<Partial<HandoffPack>>;
+export type HandoffSummarizer = (
+  input: CompileHandoffInput,
+  draft: HandoffPack,
+) => Promise<Partial<HandoffPack>>;
+
+export type HandoffCompleter = (params: {
+  messages: OpenAiChatMessage[];
+  tools: OpenAiToolDefinition[];
+}) => Promise<OpenAiChatResponse>;
+
+/**
+ * Builds an LLM-powered Handoff 2.0 summarizer that synthesizes large diffs, verification
+ * failures, and activity logs into a high-signal executive brief under a strict timeout,
+ * degrading gracefully to deterministic structured handoff if offline or unconfigured.
+ */
+export function createLlmHandoffSummarizer(
+  getCompleter: () => HandoffCompleter | undefined,
+  options: { timeoutMs?: number; minSignalChars?: number } = {},
+): HandoffSummarizer {
+  const timeoutMs = options.timeoutMs ?? 15_000;
+  const minSignalChars = options.minSignalChars ?? 300;
+
+  return async (input, draft) => {
+    const completer = getCompleter();
+    if (!completer) return {};
+
+    const ver = input.snapshot.lastVerification;
+    const signalSize =
+      draft.workspaceSnapshot.diffExcerpt.length +
+      draft.recentActivity.join("\n").length +
+      (ver ? ver.stdout.length + ver.stderr.length : 0);
+
+    if (signalSize < minSignalChars && draft.completedItems.length === 0) {
+      return {};
+    }
+
+    const digestPayload = {
+      goal: draft.goal,
+      handoffReason: draft.reason,
+      fromDriver: draft.fromDriver,
+      toDriver: draft.toDriver ?? "auto",
+      changedFiles: draft.workspaceSnapshot.changedFiles,
+      untrackedFiles: draft.workspaceSnapshot.untrackedFiles,
+      diffStat: draft.workspaceSnapshot.diffStat.slice(0, 1200),
+      diffExcerpt: draft.workspaceSnapshot.diffExcerpt.slice(0, 4500),
+      lastVerification: ver
+        ? {
+            command: ver.command,
+            ok: ver.ok,
+            exitCode: ver.exitCode,
+            outputExcerpt: extractVerificationExcerpt(ver, 1600),
+          }
+        : null,
+      keyDecisions: draft.keyDecisions.slice(-8),
+      deadEnds: draft.deadEnds.slice(-8),
+      recentActivity: draft.recentActivity.slice(-10),
+      draftNextStep: draft.nextStepInstruction,
+    };
+
+    const callPromise = completer({
+      tools: [],
+      messages: [
+        {
+          role: "system",
+          content:
+            "You are Kovra's Handoff Compiler. Compress raw cross-agent state into a razor-sharp JSON handoff brief for the receiving coding agent. " +
+            "Return ONLY valid JSON with keys: `semanticSummary` (3-6 concise bullet points covering what is solidly done, exact root cause of any blocker/test failure, and exact files/symbols to touch next) and `nextStepInstruction` (1-2 crisp imperative sentences). No markdown fences.",
+        },
+        {
+          role: "user",
+          content: JSON.stringify(digestPayload),
+        },
+      ],
+    });
+
+    const timeoutPromise = new Promise<null>((resolve) => {
+      const timer = setTimeout(() => resolve(null), timeoutMs);
+      timer.unref?.();
+    });
+
+    const res = await Promise.race([callPromise, timeoutPromise]);
+    if (!res) return {};
+
+    const raw = (res.message.content ?? "").trim();
+    const cleaned = raw.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/i, "").trim();
+    try {
+      const parsed = JSON.parse(cleaned) as {
+        semanticSummary?: unknown;
+        nextStepInstruction?: unknown;
+      };
+      const patch: Partial<HandoffPack> = {};
+      if (typeof parsed.semanticSummary === "string" && parsed.semanticSummary.trim()) {
+        patch.semanticSummary = parsed.semanticSummary.trim().slice(0, 2000);
+      }
+      if (typeof parsed.nextStepInstruction === "string" && parsed.nextStepInstruction.trim()) {
+        patch.nextStepInstruction = parsed.nextStepInstruction.trim().slice(0, 800);
+      }
+      return patch;
+    } catch {
+      // If model returned crisp prose instead of JSON, use it directly as semanticSummary.
+      if (cleaned.length >= 20) {
+        return { semanticSummary: cleaned.slice(0, 1600) };
+      }
+      return {};
+    }
+  };
+}
 
 export class HandoffCompiler {
   private readonly summarizer?: HandoffSummarizer;
@@ -33,7 +141,12 @@ export class HandoffCompiler {
   async compile(input: CompileHandoffInput): Promise<HandoffPack> {
     const completedItems = input.task.runs
       .filter((r) => r.status === "COMPLETED" && r.summary)
-      .map((r) => `[${r.driverId}/${r.role}] ${r.summary}`);
+      .map((r) => {
+        const cpTag = r.checkpointRef ? ` (checkpoint: ${r.checkpointRef.split("/").at(-1)})` : "";
+        const verTag =
+          r.verifiedOk === true ? " [verified PASS]" : r.verifiedOk === false ? " [verified FAIL]" : "";
+        return `[${r.driverId}/${r.role}${cpTag}${verTag}] ${truncate(r.summary ?? "", 400)}`;
+      });
 
     const recentActivity = this.extractRecentActivity(input.recentEvents, 12);
 
@@ -75,13 +188,17 @@ export class HandoffCompiler {
 
   private extractRecentActivity(events: StoredEvent[], limit: number): string[] {
     const lines: string[] = [];
-    for (const evt of events.slice(-limit * 2)) {
+    for (const evt of events.slice(-limit * 3)) {
       const p = evt.payload as Record<string, unknown> | undefined;
       if (!p) continue;
       if (evt.eventType === "message" && typeof p.text === "string" && p.text.trim()) {
         lines.push(`[${evt.driverId ?? "agent"}] ${truncate(p.text.trim(), 240)}`);
       } else if (evt.eventType === "tool_call" && typeof p.tool === "string") {
-        lines.push(`[tool] ${p.tool}`);
+        const cmd =
+          p.args && typeof p.args === "object" && "command" in p.args
+            ? ` ${truncate(String((p.args as Record<string, unknown>).command ?? ""), 100)}`
+            : "";
+        lines.push(`[tool] ${p.tool}${cmd}`);
       } else if (evt.eventType === "tool_result" && typeof p.tool === "string") {
         const status = p.ok ? "OK" : "FAIL";
         const snippet = typeof p.outputSnippet === "string" ? truncate(p.outputSnippet, 160) : "";
@@ -90,6 +207,8 @@ export class HandoffCompiler {
         lines.push(`[quota_error] ${truncate(p.rawMessage, 200)}`);
       } else if (evt.eventType === "error" && typeof p.message === "string") {
         lines.push(`[error] ${truncate(p.message, 200)}`);
+      } else if (evt.eventType === "checkpoint.reverted" && typeof p.reason === "string") {
+        lines.push(`[rollback] Reverted workspace to ${String(p.targetRunId ?? "checkpoint")}: ${truncate(p.reason, 160)}`);
       }
     }
     return lines.slice(-limit);
@@ -107,10 +226,22 @@ export class HandoffCompiler {
       return `Previous agent (${input.fromDriver}) hit a quota/rate limit mid-task. Inspect the current workspace diff and seamlessly finish the remaining work toward the goal.`;
     }
     if (input.reason === "LOOP_STUCK") {
-      return `Previous agent (${input.fromDriver}) got stuck repeating failing attempts. Review the dead-ends below, take a fresh approach, and complete the task.`;
+      return `Previous agent (${input.fromDriver}) got stuck repeating failing or stagnant attempts. Review the dead-ends below, take a fresh approach, and complete the task.`;
     }
     return "Inspect the current workspace state, avoid listed dead-ends, and complete the remaining work.";
   }
+}
+
+/**
+ * Tail-preserving verification excerpt: keeps both opening context (25%) and trailing failure
+ * assertions/stack traces (75%) so critical test failure lines are never truncated away.
+ */
+export function extractVerificationExcerpt(v: VerificationResult, maxChars = 2200): string {
+  const combined = [v.stdout.trim(), v.stderr.trim()].filter(Boolean).join("\n");
+  if (combined.length <= maxChars) return combined;
+  const headChars = Math.floor(maxChars * 0.25);
+  const tailChars = maxChars - headChars - 32;
+  return `${combined.slice(0, headChars)}\n... (omitted ${combined.length - headChars - tailChars} chars) ...\n${combined.slice(-tailChars)}`;
 }
 
 export function renderInitialPrompt(task: TaskLedger, role: AgentRole, repoMemory: MemoryEntry[]): string {
@@ -164,6 +295,10 @@ export function renderHandoffPrompt(pack: HandoffPack, role: AgentRole, roleInst
     "## Original Goal (Canonical)",
     pack.goal,
   ];
+
+  if (pack.semanticSummary) {
+    sections.push("", "## Executive Handoff Brief (Synthesized)", pack.semanticSummary);
+  }
 
   if (pack.acceptanceCriteria.length > 0) {
     sections.push("", "## Acceptance Criteria");
@@ -222,9 +357,9 @@ export function renderHandoffPrompt(pack: HandoffPack, role: AgentRole, roleInst
       `### Last Verification (${v.ok ? "PASS" : "FAIL"} — exit ${v.exitCode})`,
       `Command: \`${v.command}\``,
     );
-    const combined = [v.stdout.trim(), v.stderr.trim()].filter(Boolean).join("\n");
-    if (combined) {
-      sections.push("```text", truncate(combined, 1800), "```");
+    const excerpt = extractVerificationExcerpt(v, 2200);
+    if (excerpt) {
+      sections.push("```text", excerpt, "```");
     }
   }
 
@@ -252,7 +387,7 @@ export function renderHandoffPrompt(pack: HandoffPack, role: AgentRole, roleInst
   return sections.join("\n");
 }
 
-function truncate(text: string, maxLen: number): string {
-  if (text.length <= maxLen) return text;
-  return `${text.slice(0, maxLen - 3)}...`;
+function truncate(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return `${text.slice(0, max - 3)}...`;
 }

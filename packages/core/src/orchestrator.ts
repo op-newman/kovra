@@ -25,13 +25,14 @@ import type {
   NormalizedAgentEvent,
   PermissionMode,
   RoutingPolicy,
+  RunDiffResult,
   RunRecord,
   TaskLedger,
   VerificationResult,
   WorkflowStageSpec,
   WorkspaceAdapter,
 } from "./types.ts";
-import { isQuotaErrorMessage, RunWatchdog } from "./watchdog.ts";
+import { detectWorkspaceOscillation, isQuotaErrorMessage, RunWatchdog } from "./watchdog.ts";
 
 export interface CreateTaskInput {
   repoPath: string;
@@ -135,6 +136,116 @@ export class KovraOrchestrator {
 
   getDagSnapshot(parentTaskId: string): DagSnapshot {
     return this.dag.getDagSnapshot(parentTaskId);
+  }
+
+  /**
+   * Returns the exact per-run diff between a run's pre-run and post-run hidden Git checkpoints.
+   */
+  async getRunDiff(taskId: string, runId?: string): Promise<RunDiffResult> {
+    const task = this.requireTask(taskId);
+    const run = runId ? task.runs.find((r) => r.id === runId) : task.runs.at(-1);
+    if (!run) {
+      throw new Error(`Run not found on task ${taskId}${runId ? `: ${runId}` : ""}`);
+    }
+    if (!run.baseCheckpointRef || !run.checkpointRef) {
+      return {
+        ok: false,
+        fromRef: run.baseCheckpointRef ?? "",
+        toRef: run.checkpointRef ?? "",
+        changedFiles: [],
+        diffStat: "",
+        diffExcerpt: "",
+        error: `Checkpoints are not available for run ${run.id}`,
+      };
+    }
+    return this.workspace.diffCheckpoints(task.worktreePath, run.baseCheckpointRef, run.checkpointRef);
+  }
+
+  /**
+   * Restores a task's worktree to a specific run's hidden Git checkpoint (zero branch history pollution)
+   * and optionally records discarded later runs as dead-ends so future agents avoid repeating them.
+   */
+  async rollbackToRun(
+    taskId: string,
+    targetRunId: string,
+    options: { mode?: "after" | "before"; reason?: string; recordDeadEnd?: boolean } = {},
+  ): Promise<{ task: TaskLedger; restoredRef: string; discardedRunIds: string[] }> {
+    const task = this.requireTask(taskId);
+    if (
+      this.activeAbortControllers.has(taskId) ||
+      task.status === "RUNNING" ||
+      task.status === "VERIFYING" ||
+      task.status === "HANDING_OFF"
+    ) {
+      throw new Error(`Cannot rollback active task ${taskId} (status=${task.status}); stop it first.`);
+    }
+
+    const idx = task.runs.findIndex((r) => r.id === targetRunId);
+    if (idx < 0) {
+      throw new Error(`Run not found on task ${taskId}: ${targetRunId}`);
+    }
+
+    const targetRun = task.runs[idx];
+    const mode = options.mode ?? "after";
+    const ref = mode === "before" ? targetRun.baseCheckpointRef : targetRun.checkpointRef;
+    if (!ref) {
+      throw new Error(`No ${mode} checkpoint ref recorded for run ${targetRunId}`);
+    }
+
+    const res = await this.workspace.restoreCheckpoint(task.worktreePath, ref);
+    if (!res.ok) {
+      throw new Error(res.error ?? `Failed to restore checkpoint ${ref}`);
+    }
+
+    const discardedRuns = mode === "before" ? task.runs.slice(idx) : task.runs.slice(idx + 1);
+    const reason = options.reason?.trim() || `Rolled back to ${mode} checkpoint of ${targetRunId}`;
+
+    if (options.recordDeadEnd !== false && discardedRuns.length > 0) {
+      for (const badRun of discardedRuns) {
+        this.ledger.addDeadEnd({
+          id: `de_${randomUUID().slice(0, 8)}`,
+          taskId,
+          runId: badRun.id,
+          driver: badRun.driverId,
+          approach: `${badRun.driverId}/${badRun.role} (${badRun.id}): ${(badRun.summary ?? badRun.errorMessage ?? "discarded attempt").slice(0, 140)}`,
+          reason,
+          createdAt: Date.now(),
+        });
+      }
+    }
+
+    this.transitionTaskStatus(taskId, "PENDING", null, null);
+    this.ledger.appendEvent({
+      taskId,
+      runId: targetRunId,
+      eventType: "checkpoint.reverted",
+      payload: {
+        targetRunId,
+        mode,
+        restoredRef: ref,
+        discardedRunIds: discardedRuns.map((r) => r.id),
+        reason,
+      },
+    });
+    this.bus.emit({
+      type: "checkpoint.reverted",
+      taskId,
+      runId: targetRunId,
+      timestamp: Date.now(),
+      data: {
+        targetRunId,
+        mode,
+        restoredRef: ref,
+        discardedRunIds: discardedRuns.map((r) => r.id),
+        reason,
+      },
+    });
+
+    return {
+      task: this.requireTask(taskId),
+      restoredRef: ref,
+      discardedRunIds: discardedRuns.map((r) => r.id),
+    };
   }
 
   async createTask(input: CreateTaskInput): Promise<TaskLedger> {
@@ -253,6 +364,8 @@ export class KovraOrchestrator {
         ) {
           this.transitionTaskStatus(taskId, "VERIFYING", null, null);
           verification = await this.workspace.runVerification(task.worktreePath, task.verifyCommand);
+          outcome.run.verifiedOk = verification.ok;
+          this.ledger.updateRun(outcome.run);
           this.ledger.appendEvent({
             taskId,
             runId: outcome.run.id,
@@ -270,6 +383,43 @@ export class KovraOrchestrator {
           });
 
           if (!verification.ok && failoverCount < maxFailovers) {
+            const freshTask = this.requireTask(taskId);
+            const osc = detectWorkspaceOscillation(freshTask.runs);
+            if (osc.oscillating) {
+              this.ledger.addDeadEnd({
+                id: `de_${randomUUID().slice(0, 8)}`,
+                taskId,
+                runId: outcome.run.id,
+                driver: driver.profile.id,
+                approach: `Verification fix attempt by ${driver.profile.id}`,
+                reason: osc.detail ?? "Workspace oscillation / zero-progress loop detected",
+                createdAt: Date.now(),
+              });
+              this.bus.emit({
+                type: "watchdog.alert",
+                taskId,
+                runId: outcome.run.id,
+                driverId: driver.profile.id,
+                timestamp: Date.now(),
+                data: {
+                  action: "failover",
+                  reason: "LOOP_STUCK",
+                  oscillationKind: osc.kind,
+                  detail: osc.detail,
+                },
+              });
+
+              // Switch away from the oscillating driver if another driver is registered; otherwise stop spinning.
+              const hasAlternative = this.router
+                .list()
+                .some((d) => d.profile.id !== driver.profile.id && !excludedDrivers.has(d.profile.id));
+              if (!hasAlternative) {
+                this.transitionTaskStatus(taskId, "FAILED", null, null);
+                return this.requireTask(taskId);
+              }
+              excludedDrivers.add(driver.profile.id);
+            }
+
             failoverCount += 1;
             const snapshot = await this.workspace.captureSnapshot(
               task.worktreePath,
@@ -279,11 +429,13 @@ export class KovraOrchestrator {
             currentHandoff = await this.handoffCompiler.compile({
               task: this.requireTask(taskId),
               fromDriver: driver.profile.id,
-              reason: "STAGE_TRANSITION",
+              reason: osc.oscillating ? "LOOP_STUCK" : "STAGE_TRANSITION",
               snapshot,
               recentEvents: this.ledger.getTaskEvents(taskId, 40),
               repoMemory,
-              nextStepInstruction: `Verification command \`${verification.command}\` failed (exit ${verification.exitCode}). Diagnose the failure output and fix the issue.`,
+              nextStepInstruction: osc.oscillating
+                ? `Previous driver (${driver.profile.id}) hit workspace oscillation (${osc.detail}). Take a fresh approach and fix verification command \`${verification.command}\` (exit ${verification.exitCode}).`
+                : `Verification command \`${verification.command}\` failed (exit ${verification.exitCode}). Diagnose the failure output and fix the issue.`,
             });
             this.ledger.saveHandoff(currentHandoff);
             continue;
@@ -1058,6 +1210,13 @@ export class KovraOrchestrator {
       handoffInId: params.handoffInId,
     };
 
+    const controller = new AbortController();
+    this.activeAbortControllers.set(params.task.id, {
+      controller,
+      driver: params.driver,
+      runId,
+    });
+
     this.ledger.createRun(run);
     this.transitionTaskStatus(params.task.id, "RUNNING", runId, params.driver.profile.id);
 
@@ -1068,13 +1227,6 @@ export class KovraOrchestrator {
       driverId: params.driver.profile.id,
       timestamp: run.startedAt,
       data: { role: params.role, handoffInId: params.handoffInId },
-    });
-
-    const controller = new AbortController();
-    this.activeAbortControllers.set(params.task.id, {
-      controller,
-      driver: params.driver,
-      runId,
     });
 
     const watchdog = new RunWatchdog(this.config.watchdog);
@@ -1091,6 +1243,32 @@ export class KovraOrchestrator {
     let finalSummary = "";
 
     try {
+      if (params.task.worktreePath) {
+        const baseCp = await this.workspace
+          .captureCheckpoint({
+            worktreePath: params.task.worktreePath,
+            taskId: params.task.id,
+            checkpointName: `${runId}-base`,
+            message: `kovra pre-run checkpoint ${runId} (${params.driver.profile.id}/${params.role})`,
+          })
+          .catch(() => ({ ok: false as const }));
+        if (controller.signal.aborted) {
+          const wasCancelled = this.activeAbortControllers.get(params.task.id)?.cancelledByUser === true;
+          run.status = "INTERRUPTED";
+          run.endedAt = Date.now();
+          run.errorMessage = wasCancelled ? "Cancelled by user" : "Interrupted by orchestrator";
+          if (!wasCancelled) {
+            this.ledger.updateRun(run);
+          }
+          return wasCancelled
+            ? { kind: "cancelled", run, detail: run.errorMessage }
+            : { kind: "aborted", run, detail: run.errorMessage };
+        }
+        if (baseCp.ok && baseCp.ref) {
+          run.baseCheckpointRef = baseCp.ref;
+          this.ledger.updateRun(run);
+        }
+      }
       const stream = params.driver.startRun({
         runId,
         taskId: params.task.id,
@@ -1145,6 +1323,7 @@ export class KovraOrchestrator {
                 : "FAILED_ERROR";
           run.endedAt = Date.now();
           run.errorMessage = verdict.detail;
+          await this.capturePostRunCheckpoint(params.task, run);
           this.ledger.updateRun(run);
 
           this.bus.emit({
@@ -1171,6 +1350,7 @@ export class KovraOrchestrator {
           run.status = "FAILED_ERROR";
           run.endedAt = Date.now();
           run.errorMessage = verdict.detail;
+          await this.capturePostRunCheckpoint(params.task, run);
           this.ledger.updateRun(run);
           return { kind: "aborted", run, detail: verdict.detail };
         }
@@ -1180,6 +1360,7 @@ export class KovraOrchestrator {
         run.status = "FAILED_STALL";
         run.endedAt = Date.now();
         run.errorMessage = `Stalled for more than ${this.config.watchdog.stallTimeoutMs}ms`;
+        await this.capturePostRunCheckpoint(params.task, run);
         this.ledger.updateRun(run);
         return {
           kind: "failover",
@@ -1195,15 +1376,18 @@ export class KovraOrchestrator {
         run.status = "INTERRUPTED";
         run.endedAt = Date.now();
         run.errorMessage = wasCancelled ? "Cancelled by user" : "Interrupted by orchestrator";
+        if (wasCancelled) {
+          return { kind: "cancelled", run, detail: run.errorMessage };
+        }
+        await this.capturePostRunCheckpoint(params.task, run);
         this.ledger.updateRun(run);
-        return wasCancelled
-          ? { kind: "cancelled", run, detail: run.errorMessage }
-          : { kind: "aborted", run, detail: run.errorMessage };
+        return { kind: "aborted", run, detail: run.errorMessage };
       }
 
       run.status = "COMPLETED";
       run.endedAt = Date.now();
       run.summary = finalSummary || lastMessage || "Completed run.";
+      await this.capturePostRunCheckpoint(params.task, run);
       this.ledger.updateRun(run);
 
       this.bus.emit({
@@ -1212,7 +1396,7 @@ export class KovraOrchestrator {
         runId,
         driverId: params.driver.profile.id,
         timestamp: run.endedAt,
-        data: { status: run.status, summary: run.summary },
+        data: { status: run.status, summary: run.summary, checkpointRef: run.checkpointRef },
       });
 
       return { kind: "completed", run };
@@ -1222,6 +1406,7 @@ export class KovraOrchestrator {
       if (stalled) {
         run.status = "FAILED_STALL";
         run.errorMessage = `Stalled for more than ${this.config.watchdog.stallTimeoutMs}ms`;
+        await this.capturePostRunCheckpoint(params.task, run);
         this.ledger.updateRun(run);
         return {
           kind: "failover",
@@ -1235,13 +1420,16 @@ export class KovraOrchestrator {
         const wasCancelled = this.activeAbortControllers.get(params.task.id)?.cancelledByUser === true;
         run.status = "INTERRUPTED";
         run.errorMessage = wasCancelled ? "Cancelled by user" : "Interrupted by orchestrator";
+        if (wasCancelled) {
+          return { kind: "cancelled", run, detail: run.errorMessage };
+        }
+        await this.capturePostRunCheckpoint(params.task, run);
         this.ledger.updateRun(run);
-        return wasCancelled
-          ? { kind: "cancelled", run, detail: run.errorMessage }
-          : { kind: "aborted", run, detail: run.errorMessage };
+        return { kind: "aborted", run, detail: run.errorMessage };
       }
       run.status = "FAILED_ERROR";
       run.errorMessage = message;
+      await this.capturePostRunCheckpoint(params.task, run);
       this.ledger.updateRun(run);
       return {
         kind: "failover",
@@ -1253,6 +1441,32 @@ export class KovraOrchestrator {
     } finally {
       clearInterval(stallTimer);
       this.activeAbortControllers.delete(params.task.id);
+    }
+  }
+
+  private async capturePostRunCheckpoint(task: TaskLedger, run: RunRecord): Promise<void> {
+    if (!task.worktreePath) return;
+    try {
+      const cp = await this.workspace.captureCheckpoint({
+        worktreePath: task.worktreePath,
+        taskId: task.id,
+        checkpointName: run.id,
+        message: `kovra post-run checkpoint ${run.id} (${run.driverId}/${run.role} ${run.status})`,
+      });
+      if (cp.ok && cp.ref) {
+        run.checkpointRef = cp.ref;
+        run.checkpointTreeSha = cp.treeSha;
+        this.bus.emit({
+          type: "checkpoint.captured",
+          taskId: task.id,
+          runId: run.id,
+          driverId: run.driverId,
+          timestamp: Date.now(),
+          data: { ref: cp.ref, commitSha: cp.commitSha, treeSha: cp.treeSha },
+        });
+      }
+    } catch {
+      // Checkpointing is best-effort for non-git workspaces.
     }
   }
 
