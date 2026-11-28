@@ -11,7 +11,7 @@ const state = {
   liveTickerByTask: {},
   drawerOpen: false,
   drawerTab: "agent",
-  agentSubtab: "report",
+  agentSubtab: "session",
   selectedTaskId: null,
   selectedRunId: null,
   selectedTaskDetail: null,
@@ -43,16 +43,12 @@ const els = {
   agentDetailRoot: document.getElementById("agentDetailRoot"),
   agentSummaryCard: document.getElementById("agentSummaryCard"),
   runSwitcher: document.getElementById("runSwitcher"),
-  subpanelReport: document.getElementById("subpanel-report"),
-  subpanelHandoff: document.getElementById("subpanel-handoff"),
+  sessionStream: document.getElementById("sessionStream"),
   subpanelDiff: document.getElementById("subpanel-diff"),
 
   drawerTaskCount: document.getElementById("drawerTaskCount"),
   btnStopAll: document.getElementById("btnStopAll"),
   drawerTaskList: document.getElementById("drawerTaskList"),
-  traceFilter: document.getElementById("traceFilter"),
-  traceAutoScroll: document.getElementById("traceAutoScroll"),
-  traceStream: document.getElementById("traceStream"),
   driverList: document.getElementById("driverList"),
   sseStatusText: document.getElementById("sseStatusText"),
   eventLog: document.getElementById("eventLog"),
@@ -266,7 +262,7 @@ function renderFocusTaskCard(task, opts = {}) {
       </div>
       <div class="focus-card-actions">
         ${active ? `<button type="button" class="btn-xs btn-danger" onclick="window.cancelTask('${esc(task.id)}')">■ 停止</button>` : ""}
-        <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(task.id)}','${active ? "timeline" : "report"}')">Agent 详情</button>
+        <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(task.id)}','session')">查看过程</button>
         <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(task.id)}','diff')">Diff</button>
         ${canMerge && !opts.hideMerge ? `<button type="button" class="btn-xs btn-ok" onclick="window.mergeTask('${esc(task.id)}')">✓ 合并</button>` : ""}
       </div>
@@ -292,7 +288,7 @@ function renderConversation(forceScroll) {
   if (state.messages.length === 0) {
     els.chatFeed.innerHTML = `<div class="welcome-box">
       <h1>今天想让 Kovra 推进什么？</h1>
-      <p>直接描述目标即可。超级大脑会在隔离 Git Worktree 里异步调度 Codex / Claude Code 并行执行、自动容灾接力与验证；点击任意任务卡片上的「Agent 详情」随时可深挖执行过程。</p>
+      <p>直接描述目标即可。超级大脑会在隔离 Git Worktree 里异步调度 Codex / Claude Code 并行执行、自动容灾接力与验证；点击任意任务卡片上的「查看过程」随时可像 Codex 桌面版一样完整查看执行会话与 Diff。</p>
     </div>`;
     return;
   }
@@ -410,16 +406,16 @@ function switchDrawerTab(tab) {
 }
 
 function switchAgentSubtab(subtab) {
-  state.agentSubtab = subtab;
+  state.agentSubtab = subtab === "diff" ? "diff" : "session";
   document.querySelectorAll("[data-agent-subtab]").forEach((btn) => {
-    btn.classList.toggle("active", btn.getAttribute("data-agent-subtab") === subtab);
+    btn.classList.toggle("active", btn.getAttribute("data-agent-subtab") === state.agentSubtab);
   });
-  ["report", "timeline", "handoff", "diff"].forEach((name) => {
-    document.getElementById(`subpanel-${name}`)?.classList.toggle("hidden", name !== subtab);
+  ["session", "diff"].forEach((name) => {
+    document.getElementById(`subpanel-${name}`)?.classList.toggle("hidden", name !== state.agentSubtab);
   });
 }
 
-window.openAgentDetail = async (taskId, subtab = "report") => {
+window.openAgentDetail = async (taskId, subtab = "session") => {
   state.selectedTaskId = taskId;
   state.selectedRunId = null;
   openDrawer("agent");
@@ -500,7 +496,7 @@ function renderAgentInspector() {
     els.runSwitcher.innerHTML =
       runs
         .map((r, idx) => {
-          const isSel = activeRun && r.id === activeRun.id;
+          const isSel = state.selectedRunId ? r.id === state.selectedRunId : false;
           return `<button type="button" class="run-pill ${isSel ? "active" : ""}" onclick="window.selectAgentRun('${esc(r.id)}')">
             <span>#${idx + 1} ${esc(r.driverId)}</span>
             <span class="muted">${esc(r.role)}</span>
@@ -513,78 +509,10 @@ function renderAgentInspector() {
         : "");
   }
 
-  // 3. Subpanel: Report (Full un-truncated Markdown report + Decisions + Dead-Ends + Consultations)
-  const reportParts = [];
-  if (activeRun) {
-    if (activeRun.errorMessage) {
-      reportParts.push(`<div class="focus-card state-failed"><div class="muted">错误 / 中断原因</div><div style="font-family:var(--mono);font-size:12px;color:#fca5a5">${esc(activeRun.errorMessage)}</div></div>`);
-    }
-    if (activeRun.summary) {
-      reportParts.push(`<div class="report-card">${renderMarkdown(activeRun.summary)}</div>`);
-    } else if (activeRun.status === "RUNNING") {
-      reportParts.push(`<div class="empty-hint">该 Agent（${esc(activeRun.driverId)}）仍在运行中，切换到「实时过程」标签查看实时命令流。</div>`);
-    } else {
-      reportParts.push(`<div class="empty-hint">本次运行暂无总结报告。</div>`);
-    }
-  } else {
-    reportParts.push(`<div class="empty-hint">该任务尚未启动 Agent 运行。</div>`);
-  }
+  // 3. Unified Codex-Desktop-style Session Stream (Prompt/Handoff -> Grouped Paired Steps -> Commentary -> Verify -> Final Report)
+  renderCodexSessionStream(task, activeRun);
 
-  if ((task.decisions || []).length > 0) {
-    reportParts.push(
-      `<details class="tool-disclosure" style="margin-left:0" open><summary>▸ 架构与实现决策 (${task.decisions.length})</summary><div class="tool-disclosure-body">${task.decisions
-        .map((d) => `<div><strong>[${esc(d.authorDriver)}]</strong> ${esc(d.summary)}</div>`)
-        .join("")}</div></details>`,
-    );
-  }
-  if ((task.deadEnds || []).length > 0) {
-    reportParts.push(
-      `<details class="tool-disclosure" style="margin-left:0"><summary>▸ 踩坑黑名单 (${task.deadEnds.length})</summary><div class="tool-disclosure-body">${task.deadEnds
-        .map((d) => `<div><strong>[${esc(d.driver)}] ${esc(d.approach)}</strong> → ${esc(d.reason)}</div>`)
-        .join("")}</div></details>`,
-    );
-  }
-  if ((task.consultations || []).length > 0) {
-    reportParts.push(
-      `<details class="tool-disclosure" style="margin-left:0" open><summary>▸ 跨模型只读咨询记录 (${task.consultations.length})</summary><div class="tool-disclosure-body">${task.consultations
-        .map(
-          (c) => `<div style="padding-bottom:8px;border-bottom:1px solid var(--border)">
-            <div class="muted">[Peer: ${esc(c.driverId)}] · ${fmtTime(c.createdAt)}</div>
-            <div style="margin:4px 0"><strong>问：</strong>${esc(c.question)}</div>
-            <div class="report-card" style="padding:8px 10px">${renderMarkdown(c.answer)}</div>
-          </div>`,
-        )
-        .join("")}</div></details>`,
-    );
-  }
-  els.subpanelReport.innerHTML = reportParts.join("");
-
-  // 4. Subpanel: Timeline (filtered by selectedRunId if one run is chosen!)
-  renderTraceStream();
-
-  // 5. Subpanel: Handoff Pack received by this run / task handoff history
-  const handoffs = task.handoffHistory || [];
-  if (handoffs.length === 0) {
-    els.subpanelHandoff.innerHTML = `<div class="empty-hint">该任务未发生跨 Agent 交班（单引擎直接运行）。</div>`;
-  } else {
-    els.subpanelHandoff.innerHTML = handoffs
-      .map((h) => {
-        const isForActiveRun = activeRun && activeRun.handoffInId === h.id;
-        return `<div class="report-card" style="${isForActiveRun ? "border-color:rgba(110,123,242,0.5)" : ""}">
-          <div class="focus-card-row" style="margin-bottom:6px">
-            <strong style="font-family:var(--mono);font-size:12px">${esc(h.id)} · ${esc(h.fromDriver)} → ${esc(h.toDriver || "auto")}</strong>
-            <span class="status-tag tag-warn">${esc(h.reason)}</span>
-          </div>
-          <div class="muted" style="margin-bottom:6px">交班时间：${fmtTime(h.createdAt)} · Commit: ${esc(h.workspaceSnapshot?.gitCommit || "-")}</div>
-          <div style="font-size:12.5px;margin-bottom:6px"><strong>交班指令：</strong>${esc(h.nextStepInstruction)}</div>
-          ${h.keyDecisions?.length ? `<div class="muted"><strong>传递决策：</strong>${esc(h.keyDecisions.join(" | "))}</div>` : ""}
-          ${h.deadEnds?.length ? `<div class="muted"><strong>传递黑名单：</strong>${esc(h.deadEnds.map((d) => `${d.approach}(${d.reason})`).join(" | "))}</div>` : ""}
-        </div>`;
-      })
-      .join("");
-  }
-
-  // 6. Subpanel: Live Diff
+  // 4. Live Diff Subpanel
   const snap = state.selectedDiffSnapshot;
   if (!snap) {
     els.subpanelDiff.innerHTML = `<div class="empty-hint">暂无 Diff 快照（Worktree 可能已清理）。</div>`;
@@ -602,6 +530,259 @@ function renderAgentInspector() {
       <div class="muted">修改：${esc((snap.changedFiles || []).join(", ") || "无")} | 新建：${esc((snap.untrackedFiles || []).join(", ") || "无")}</div>
       <pre class="diff-pre">${diffHtml}</pre>
     `;
+  }
+}
+
+function prettifyShellCommand(raw) {
+  let s = String(raw || "").trim();
+  // Strip Windows PowerShell wrapper prefix so users see the actual command, just like Codex Desktop!
+  s = s.replace(/^"?(?:[A-Za-z]:\\+Windows\\+System32\\+WindowsPowerShell\\+v[\d.]+\\+)?powershell(?:\.exe)?"?\s+-Command\s+/i, "");
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1);
+  }
+  return s.replace(/\s+/g, " ").trim();
+}
+
+function buildCodexSessionBlocks(events) {
+  // Pair tool_call + tool_result into single steps and group consecutive silent steps between prose messages!
+  const blocks = [];
+  let currentSteps = [];
+
+  const flushSteps = () => {
+    if (currentSteps.length > 0) {
+      blocks.push({ kind: "steps", steps: currentSteps });
+      currentSteps = [];
+    }
+  };
+
+  for (const evt of events) {
+    const type = evt.eventType;
+    const p = evt.payload || {};
+
+    if (type === "tool_call") {
+      const isShell = p.tool === "shell" || p.tool === "run_command";
+      const rawCmd =
+        p.args && typeof p.args === "object" && p.args.command
+          ? String(p.args.command)
+          : JSON.stringify(p.args ?? {});
+      const cleanLabel = isShell ? prettifyShellCommand(rawCmd) : `${p.tool || "tool"} ${rawCmd}`;
+      currentSteps.push({
+        kind: "tool",
+        tool: p.tool || "tool",
+        label: cleanLabel,
+        rawInput: rawCmd,
+        status: "running",
+        output: "",
+        time: evt.createdAt,
+      });
+      continue;
+    }
+
+    if (type === "tool_result") {
+      // Pair with the most recent pending tool step
+      let paired = null;
+      for (let i = currentSteps.length - 1; i >= 0; i -= 1) {
+        if (currentSteps[i].kind === "tool" && currentSteps[i].status === "running") {
+          paired = currentSteps[i];
+          break;
+        }
+      }
+      if (paired) {
+        paired.status = p.ok ? "ok" : "err";
+        paired.output = String(p.outputSnippet || "");
+      } else {
+        const cleanTool = prettifyShellCommand(String(p.tool || "tool").replace(/^shell:/, ""));
+        currentSteps.push({
+          kind: "tool",
+          tool: p.tool || "tool",
+          label: cleanTool,
+          rawInput: cleanTool,
+          status: p.ok ? "ok" : "err",
+          output: String(p.outputSnippet || ""),
+          time: evt.createdAt,
+        });
+      }
+      continue;
+    }
+
+    if (type === "thinking") {
+      const text = String(p.text || "").trim();
+      if (text) {
+        currentSteps.push({
+          kind: "thinking",
+          label: text.slice(0, 120),
+          output: text,
+          status: "think",
+          time: evt.createdAt,
+        });
+      }
+      continue;
+    }
+
+    if (type === "message") {
+      const text = String(p.text || "").trim();
+      if (text) {
+        flushSteps();
+        blocks.push({ kind: "message", text, time: evt.createdAt });
+      }
+      continue;
+    }
+
+    if (type === "verification") {
+      flushSteps();
+      blocks.push({ kind: "verification", payload: p, time: evt.createdAt });
+      continue;
+    }
+
+    if (type === "quota_error" || type === "error") {
+      flushSteps();
+      blocks.push({
+        kind: "error",
+        isQuota: type === "quota_error",
+        text: String(p.rawMessage || p.message || ""),
+        time: evt.createdAt,
+      });
+    }
+  }
+  flushSteps();
+  return blocks;
+}
+
+function renderCodexSessionStream(task, activeRun) {
+  const html = [];
+
+  // 1. Top Prompt / Handoff Assignment Bubble (just like Codex Desktop's top user prompt!)
+  const handoffIn = activeRun?.handoffInId
+    ? (task.handoffHistory || []).find((h) => h.id === activeRun.handoffInId)
+    : null;
+
+  if (handoffIn) {
+    html.push(`<details class="session-prompt-box">
+      <summary>
+        <span><strong>交班输入</strong> · ${esc(handoffIn.fromDriver)} → ${esc(handoffIn.toDriver || activeRun.driverId)} (${esc(handoffIn.reason)})</span>
+        <span class="muted">展开</span>
+      </summary>
+      <div class="session-prompt-body"><strong>交班指令：</strong>${esc(handoffIn.nextStepInstruction)}\n\n<strong>原始目标：</strong>${esc(task.goal)}${handoffIn.deadEnds?.length ? `\n\n<strong>避坑黑名单：</strong>\n${handoffIn.deadEnds.map((d) => `- ${d.approach}: ${d.reason}`).join("\n")}` : ""}</div>
+    </details>`);
+  } else {
+    html.push(`<details class="session-prompt-box">
+      <summary>
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><strong>任务目标</strong> · ${esc(task.goal)}</span>
+        <span class="muted">展开</span>
+      </summary>
+      <div class="session-prompt-body">${esc(task.goal)}${task.verifyCommand ? `\n\n验证命令：${task.verifyCommand}` : ""}</div>
+    </details>`);
+  }
+
+  // 2. Filter events to selected Run (or all runs if "全部 Run" chosen)
+  const runEvents = state.traceEvents.filter(
+    (e) => !state.selectedRunId || !e.runId || e.runId === state.selectedRunId,
+  );
+  const blocks = buildCodexSessionBlocks(runEvents);
+  const isRunningNow = activeRun?.status === "RUNNING";
+
+  // 3. Render Codex-style grouped steps & interleaved Markdown commentary
+  blocks.forEach((blk, idx) => {
+    if (blk.kind === "steps") {
+      const toolCount = blk.steps.filter((s) => s.kind === "tool").length;
+      const errCount = blk.steps.filter((s) => s.status === "err").length;
+      const thinkCount = blk.steps.filter((s) => s.kind === "thinking").length;
+      const parts = [];
+      if (toolCount > 0) parts.push(`${toolCount} 次命令/工具`);
+      if (thinkCount > 0) parts.push(`${thinkCount} 段思考`);
+      if (errCount > 0) parts.push(`${errCount} 次失败`);
+      const isLastBlockWhileRunning = isRunningNow && idx === blocks.length - 1;
+
+      html.push(`<details class="step-group" ${isLastBlockWhileRunning ? "open" : ""}>
+        <summary>
+          <span>▸ 执行了 ${parts.join(" · ") || `${blk.steps.length} 步`}</span>
+          <span class="muted">${fmtTime(blk.steps[blk.steps.length - 1].time || Date.now())}</span>
+        </summary>
+        <div class="step-group-list">${blk.steps
+          .map((step) => {
+            const icon =
+              step.status === "ok"
+                ? `<span class="step-icon-ok">✓</span>`
+                : step.status === "err"
+                  ? `<span class="step-icon-err">✕</span>`
+                  : step.status === "think"
+                    ? `<span class="step-icon-think">💭</span>`
+                    : `<span class="step-icon-run">◌</span>`;
+            const detailText =
+              step.kind === "tool"
+                ? `$ ${step.rawInput}\n\n${step.output || "(无输出)"}`
+                : step.output;
+            return `<details class="step-row">
+              <summary>${icon}<span class="step-row-label" title="${esc(step.label)}">${esc(step.label)}</span></summary>
+              <pre class="step-output">${esc(detailText)}</pre>
+            </details>`;
+          })
+          .join("")}</div>
+      </details>`);
+      return;
+    }
+
+    if (blk.kind === "message") {
+      // Skip duplicating the final summary if it equals activeRun.summary
+      if (activeRun?.summary && blk.text === activeRun.summary.trim()) return;
+      html.push(`<div class="session-commentary">${renderMarkdown(blk.text)}</div>`);
+      return;
+    }
+
+    if (blk.kind === "verification") {
+      const v = blk.payload;
+      const out = `${String(v.stdout || "")}\n${String(v.stderr || "")}`.trim();
+      html.push(`<details class="session-verify-card ${v.ok ? "ok" : "fail"}">
+        <summary>
+          <span>${v.ok ? "✅" : "❌"} <strong>验证${v.ok ? "通过" : "失败"}</strong> · <code>${esc(v.command)}</code></span>
+          <span class="muted">exit ${v.exitCode} · ${fmtDuration(0, v.durationMs)}</span>
+        </summary>
+        <pre class="step-output" style="margin:0 10px 10px">${esc(out || "(无输出)")}</pre>
+      </details>`);
+      return;
+    }
+
+    if (blk.kind === "error") {
+      html.push(`<div class="focus-card state-failed">
+        <div class="muted">${blk.isQuota ? "🚨 触发 429 / 额度限流（Watchdog 已接管）" : "✕ 运行报错"}</div>
+        <div style="font-family:var(--mono);font-size:12px;color:#fca5a5">${esc(blk.text)}</div>
+      </div>`);
+    }
+  });
+
+  // 4. Active live spinner OR Final Markdown Summary
+  if (isRunningNow) {
+    html.push(`<div class="session-live-footer"><span class="spinner"></span><span>${esc(activeRun.driverId)} 正在执行中，新步骤会实时追加…</span></div>`);
+  } else if (activeRun?.errorMessage && !activeRun.summary) {
+    html.push(`<div class="focus-card state-failed"><div class="muted">中断 / 失败原因</div><div style="font-family:var(--mono);font-size:12px;color:#fca5a5">${esc(activeRun.errorMessage)}</div></div>`);
+  } else if (activeRun?.summary) {
+    html.push(`<div class="session-final-card">${renderMarkdown(activeRun.summary)}</div>`);
+  } else if (blocks.length === 0) {
+    html.push(`<div class="empty-hint">本次运行暂无输出记录。</div>`);
+  }
+
+  // 5. Optional collapsed Decisions / Dead-Ends / Peer Consultations at bottom
+  if ((task.decisions || []).length > 0) {
+    html.push(`<details class="step-group"><summary>▸ 沉淀的架构决策 (${task.decisions.length})</summary><div class="step-group-list">${task.decisions
+      .map((d) => `<div style="padding:3px 6px;font-size:12px"><strong>[${esc(d.authorDriver)}]</strong> ${esc(d.summary)}</div>`)
+      .join("")}</div></details>`);
+  }
+  if ((task.deadEnds || []).length > 0) {
+    html.push(`<details class="step-group"><summary>▸ 踩坑黑名单 (${task.deadEnds.length})</summary><div class="step-group-list">${task.deadEnds
+      .map((d) => `<div style="padding:3px 6px;font-size:12px"><strong>[${esc(d.driver)}] ${esc(d.approach)}</strong> → ${esc(d.reason)}</div>`)
+      .join("")}</div></details>`);
+  }
+  if ((task.consultations || []).length > 0) {
+    html.push(`<details class="step-group"><summary>▸ 跨模型审查记录 (${task.consultations.length})</summary><div class="step-group-list">${task.consultations
+      .map((c) => `<div style="padding:6px;border-bottom:1px solid var(--border)"><div class="muted">Peer: ${esc(c.driverId)} · ${fmtTime(c.createdAt)}</div><div style="margin:4px 0;font-size:12.5px"><strong>问：</strong>${esc(c.question)}</div><div class="session-commentary">${renderMarkdown(c.answer)}</div></div>`)
+      .join("")}</div></details>`);
+  }
+
+  const wasAtBottom =
+    els.sessionStream.scrollHeight - els.sessionStream.scrollTop - els.sessionStream.clientHeight < 100;
+  els.sessionStream.innerHTML = html.join("");
+  if (isRunningNow && wasAtBottom) {
+    els.sessionStream.scrollTop = els.sessionStream.scrollHeight;
   }
 }
 
@@ -630,8 +811,7 @@ function renderDrawerTasks() {
         <div class="drawer-task-meta">${esc(t.branchName)} · ${esc(runChain)}</div>
         <div class="drawer-task-actions">
           ${active ? `<button type="button" class="btn-xs btn-danger" onclick="window.cancelTask('${esc(t.id)}')">■ 停止</button>` : ""}
-          <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(t.id)}','report')">Agent 详情</button>
-          <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(t.id)}','timeline')">实时过程</button>
+          <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(t.id)}','session')">查看过程</button>
           <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(t.id)}','diff')">Diff</button>
           ${canMerge ? `<button type="button" class="btn-xs btn-ok" onclick="window.mergeTask('${esc(t.id)}')">✓ 合并</button>` : ""}
           ${canClean ? `<button type="button" class="btn-subtle" onclick="window.cleanupWorktree('${esc(t.id)}')">清理</button>` : ""}
@@ -683,87 +863,19 @@ function renderDrawerDrivers() {
     .join("");
 }
 
-// === Live Worker Trace Stream ===
+// === Live Worker Ticker Helper ===
 function formatTicker(driverId, eventType, payload) {
   const p = payload || {};
   const tag = driverId || "worker";
   if (eventType === "tool_call") {
-    const cmd = p.args && typeof p.args === "object" && p.args.command ? p.args.command : JSON.stringify(p.args || "");
-    return `🔧 [${tag}] ${p.tool || "tool"}: ${String(cmd).slice(0, 110)}`;
+    const cmd = p.args && typeof p.args === "object" && p.args.command ? prettifyShellCommand(p.args.command) : JSON.stringify(p.args || "");
+    return `🔧 [${tag}] ${String(cmd).slice(0, 110)}`;
   }
-  if (eventType === "tool_result") return `${p.ok ? "✓" : "✕"} [${tag}] ${p.tool || "tool"}`;
+  if (eventType === "tool_result") return `${p.ok ? "✓" : "✕"} [${tag}] ${prettifyShellCommand(String(p.tool || "tool").replace(/^shell:/, "")).slice(0, 90)}`;
   if (eventType === "message") return `💬 [${tag}] ${String(p.text || "").slice(0, 110)}`;
   if (eventType === "thinking") return `🧠 [${tag}] ${String(p.text || "").slice(0, 110)}`;
   if (eventType === "quota_error") return `🚨 [${tag}] 429 限流，准备自动接力...`;
   return `⚡ [${tag}] ${eventType}`;
-}
-
-function renderTraceItem(evt) {
-  if (state.selectedRunId && evt.runId && evt.runId !== state.selectedRunId) return "";
-  const type = evt.eventType;
-  const p = evt.payload || {};
-  const filter = els.traceFilter.value;
-  if (filter === "tools" && type !== "tool_call" && type !== "tool_result") return "";
-  if (filter === "messages" && type !== "message" && type !== "thinking" && type !== "completed") return "";
-  if (filter === "alerts" && type !== "error" && type !== "quota_error" && type !== "verification" && type !== "task.cancelled") return "";
-
-  let cls = "";
-  let title = `${evt.driverId || "sys"} · ${type}`;
-  let body = "";
-
-  if (type === "tool_call") {
-    cls = "t-tool";
-    title = `🔧 ${evt.driverId || "agent"} · ${p.tool || "tool"}`;
-    body = p.args && typeof p.args === "object" && p.args.command ? String(p.args.command) : JSON.stringify(p.args ?? {}, null, 2);
-  } else if (type === "tool_result") {
-    cls = p.ok ? "t-ok" : "t-err";
-    title = `${p.ok ? "✓" : "✕"} ${evt.driverId || "agent"} · ${p.tool || "result"}`;
-    body = String(p.outputSnippet || "(empty)");
-  } else if (type === "thinking") {
-    cls = "t-think";
-    title = `🧠 ${evt.driverId || "agent"} · thinking`;
-    body = String(p.text || "");
-  } else if (type === "message") {
-    cls = "t-msg";
-    title = `💬 ${evt.driverId || "agent"}`;
-    body = String(p.text || "");
-  } else if (type === "completed") {
-    cls = "t-ok";
-    title = `🏁 ${evt.driverId || "agent"} · completed`;
-    body = String(p.summary || "");
-  } else if (type === "quota_error" || type === "error") {
-    cls = "t-err";
-    title = `🚨 ${evt.driverId || "agent"} · ${type}`;
-    body = String(p.rawMessage || p.message || "");
-  } else if (type === "verification") {
-    cls = p.ok ? "t-ok" : "t-err";
-    title = `${p.ok ? "✅" : "❌"} verify (exit ${p.exitCode})`;
-    body = `$ ${p.command}\n${String(p.stdout || "")}\n${String(p.stderr || "")}`.trim();
-  } else if (type === "usage") {
-    title = `📊 usage`;
-    body = `in=${fmtTokens(p.inputTokens)}, out=${fmtTokens(p.outputTokens)}, cost=$${p.costUsd ?? 0}`;
-  } else {
-    body = JSON.stringify(p);
-  }
-
-  const bodyHtml =
-    body.length > 320
-      ? `<div>${esc(body.slice(0, 320))}…</div><details class="trace-details"><summary>展开完整内容 (${body.length} 字符)</summary><pre>${esc(body)}</pre></details>`
-      : `<div>${esc(body)}</div>`;
-
-  return `<div class="trace-item ${cls}">
-    <div class="trace-item-head"><span>${esc(title)}</span><span>${fmtTime(evt.createdAt || Date.now())}</span></div>
-    ${bodyHtml}
-  </div>`;
-}
-
-function renderTraceStream() {
-  if (!state.selectedTaskId) return;
-  const html = state.traceEvents.map(renderTraceItem).filter(Boolean).join("");
-  els.traceStream.innerHTML = html || `<div class="empty-hint">该 Run 暂无匹配的实时事件。</div>`;
-  if (els.traceAutoScroll.checked) {
-    els.traceStream.scrollTop = els.traceStream.scrollHeight;
-  }
 }
 
 function appendEventLog(line) {
@@ -828,7 +940,7 @@ window.triggerConsult = async (taskId) => {
   alert(`[${res.consultation.driverId} 审查意见]\n\n${res.consultation.answer}`);
   await refreshAll();
   if (state.selectedTaskId === taskId) {
-    await window.openAgentDetail(taskId, "report");
+    await window.openAgentDetail(taskId, "session");
   }
 };
 
@@ -891,7 +1003,7 @@ els.chatFeed.addEventListener("click", (e) => {
   const btn = e.target.closest("[data-open-task]");
   if (btn) {
     const id = btn.getAttribute("data-open-task");
-    if (id) void window.openAgentDetail(id, "report");
+    if (id) void window.openAgentDetail(id, "session");
   }
 });
 
@@ -913,7 +1025,7 @@ els.btnToggleTasks.addEventListener("click", () => {
 
 els.btnActiveStatus.addEventListener("click", () => {
   const running = state.tasks.find(isTaskActive);
-  if (running) void window.openAgentDetail(running.id, "timeline");
+  if (running) void window.openAgentDetail(running.id, "session");
   else openDrawer("tasks");
 });
 
@@ -927,11 +1039,9 @@ document.querySelectorAll(".inspector-tabs .tab-btn").forEach((btn) => {
 
 document.querySelectorAll("[data-agent-subtab]").forEach((btn) => {
   btn.addEventListener("click", () => {
-    switchAgentSubtab(btn.getAttribute("data-agent-subtab") || "report");
+    switchAgentSubtab(btn.getAttribute("data-agent-subtab") || "session");
   });
 });
-
-els.traceFilter.addEventListener("change", renderTraceStream);
 
 els.btnStopAll.addEventListener("click", async () => {
   if (!confirm("确定立即急停所有运行中的后台 Worker？")) return;
@@ -1125,6 +1235,23 @@ function connectSse() {
     es.addEventListener(type, (e) => {
       appendEventLog(`[${type}] ${e.data.slice(0, 220)}`);
       void refreshAll();
+      if (
+        state.drawerOpen &&
+        state.drawerTab === "agent" &&
+        state.selectedTaskId &&
+        (type === "run.finished" || type === "run.started" || type === "verification.completed")
+      ) {
+        const tid = state.selectedTaskId;
+        Promise.all([
+          api(`/tasks/${encodeURIComponent(tid)}/events?limit=400`).catch(() => null),
+          api(`/tasks/${encodeURIComponent(tid)}/diff`).catch(() => null),
+        ]).then(([evRes, diffRes]) => {
+          if (state.selectedTaskId !== tid) return;
+          if (evRes?.events) state.traceEvents = evRes.events;
+          if (diffRes && "snapshot" in diffRes) state.selectedDiffSnapshot = diffRes.snapshot;
+          renderAgentInspector();
+        });
+      }
     });
   }
 
@@ -1152,8 +1279,10 @@ function connectSse() {
           createdAt: evt.timestamp || Date.now(),
         });
         if (state.traceEvents.length > 500) state.traceEvents.shift();
-        if (state.agentSubtab === "timeline") {
-          renderTraceStream();
+        if (state.agentSubtab === "session" && state.selectedTaskDetail) {
+          const runs = state.selectedTaskDetail.runs || [];
+          const activeRun = runs.find((r) => r.id === state.selectedRunId) || runs.at(-1) || null;
+          renderCodexSessionStream(state.selectedTaskDetail, activeRun);
         }
       }
     } catch {

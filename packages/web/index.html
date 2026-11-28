@@ -80,35 +80,20 @@
         <button class="icon-btn" id="btnCloseDrawer" title="收起侧边栏">✕</button>
       </div>
 
-      <!-- Tab 1: Rich Per-Run Agent Execution Inspector -->
+      <!-- Tab 1: Codex-Desktop-Style Unified Agent Session View -->
       <div class="inspector-panel" id="panel-agent">
-        <div id="agentEmptyState" class="empty-hint">点击对话或任务列表中的任意任务，即可详细查看每个被调度 Agent 的报告、实时过程、交班单与 Diff。</div>
+        <div id="agentEmptyState" class="empty-hint">点击对话或任务列表中的任意任务，即可像 Codex 桌面版一样完整回看或实时围观该 Agent 的运行会话与 Diff。</div>
         <div id="agentDetailRoot" class="agent-detail-root hidden">
           <div class="agent-summary-card" id="agentSummaryCard"></div>
           <div class="run-switcher" id="runSwitcher"></div>
           <div class="subtab-bar">
-            <button class="subtab-btn active" data-agent-subtab="report">执行报告</button>
-            <button class="subtab-btn" data-agent-subtab="timeline">实时过程</button>
-            <button class="subtab-btn" data-agent-subtab="handoff">交班单</button>
+            <button class="subtab-btn active" data-agent-subtab="session">运行会话</button>
             <button class="subtab-btn" data-agent-subtab="diff">代码 Diff</button>
           </div>
 
-          <div class="agent-subpanel" id="subpanel-report"></div>
-
-          <div class="agent-subpanel hidden" id="subpanel-timeline">
-            <div class="panel-toolbar" style="padding-bottom:8px">
-              <select id="traceFilter" class="mini-select">
-                <option value="all">全部事件</option>
-                <option value="tools">仅命令/工具</option>
-                <option value="messages">仅消息/思考</option>
-                <option value="alerts">仅报错/验证</option>
-              </select>
-              <label class="mini-check"><input type="checkbox" id="traceAutoScroll" checked /> 自动滚屏</label>
-            </div>
-            <div class="trace-stream" id="traceStream"></div>
+          <div class="agent-subpanel" id="subpanel-session">
+            <div class="session-stream" id="sessionStream"></div>
           </div>
-
-          <div class="agent-subpanel hidden" id="subpanel-handoff"></div>
 
           <div class="agent-subpanel hidden" id="subpanel-diff"></div>
         </div>
