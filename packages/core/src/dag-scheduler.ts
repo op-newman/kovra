@@ -218,6 +218,9 @@ export class KovraDagScheduler {
       repoPath: input.repoPath,
       worktreePath: parentWt.worktreePath,
       branchName: parentWt.branchName,
+      workspaceMode: "isolated",
+      workspacePort: parentWt.port,
+      detachedHead: parentWt.detachedHead,
       goal: input.goal,
       acceptanceCriteria: input.acceptanceCriteria ?? [],
       verifyCommand: input.verifyCommand,
@@ -443,6 +446,8 @@ export class KovraDagScheduler {
         this.orchestrator.ledger.updateTaskState(freshChild.id, {
           worktreePath: wt.worktreePath,
           branchName: wt.branchName,
+          workspaceMode: "isolated",
+          workspacePort: wt.port ?? null,
         });
       });
     }

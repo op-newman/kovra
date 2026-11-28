@@ -431,6 +431,30 @@ export class KovraDaemonServer {
         return;
       }
 
+      // === Workspaces (Workspace v2 Workbench API) ===
+      if (method === "GET" && path === "/workspaces") {
+        sendJson(res, 200, this.runtime.orchestrator.listWorkspaces(this.runtime.repoPath));
+        return;
+      }
+
+      if (method === "POST" && path === "/workspaces/revert-local") {
+        const body = await readJsonBody(req);
+        if (typeof body.checkpointRef !== "string" || !body.checkpointRef.trim()) {
+          sendJson(res, 400, { error: "Field 'checkpointRef' is required" });
+          return;
+        }
+        const reverted = await this.runtime.orchestrator.revertLocalApply(
+          this.runtime.repoPath,
+          body.checkpointRef.trim(),
+        );
+        if (!reverted.ok) {
+          sendJson(res, 409, reverted);
+          return;
+        }
+        sendJson(res, 200, reverted);
+        return;
+      }
+
       // === Tasks ===
       if (method === "GET" && path === "/tasks") {
         const tasks = this.runtime.ledger.listTasks(50);
@@ -444,9 +468,21 @@ export class KovraDaemonServer {
           sendJson(res, 400, { error: "Field 'goal' is required" });
           return;
         }
+        const workspaceMode =
+          body.workspaceMode === "local-readonly" ||
+          body.workspaceMode === "local-inplace" ||
+          body.workspaceMode === "isolated"
+            ? body.workspaceMode
+            : undefined;
         const task = await this.runtime.orchestrator.createTask({
           repoPath: typeof body.repoPath === "string" ? body.repoPath : this.runtime.repoPath,
           goal: body.goal.trim(),
+          workspaceMode,
+          detachedHead: body.detachedHead === true || body.detached === true,
+          reuseWorkspaceFromTaskId:
+            typeof body.reuseWorkspaceFromTaskId === "string" && body.reuseWorkspaceFromTaskId.trim()
+              ? body.reuseWorkspaceFromTaskId.trim()
+              : undefined,
           acceptanceCriteria: Array.isArray(body.acceptanceCriteria)
             ? body.acceptanceCriteria.map(String)
             : [],
@@ -505,6 +541,32 @@ export class KovraDaemonServer {
           await this.runtime.workspace.removeWorktree(task.repoPath, task.worktreePath, task.branchName);
         }
         sendJson(res, 200, { ok: true, taskId, removedWorktree: task.worktreePath, removedBranch: task.branchName });
+        return;
+      }
+
+      const applyLocalMatch = /^\/tasks\/([^/]+)\/apply-local$/.exec(path);
+      if (method === "POST" && applyLocalMatch) {
+        const taskId = decodeURIComponent(applyLocalMatch[1]);
+        const { result, task } = await this.runtime.orchestrator.applyTaskToLocal(taskId);
+        if (!result.ok) {
+          sendJson(res, 409, { ok: false, result, task, error: result.error });
+          return;
+        }
+        sendJson(res, 200, { ok: true, result, task });
+        return;
+      }
+
+      const createBranchMatch = /^\/tasks\/([^/]+)\/create-branch$/.exec(path);
+      if (method === "POST" && createBranchMatch) {
+        const taskId = decodeURIComponent(createBranchMatch[1]);
+        const body = await readJsonBody(req);
+        const branchName = typeof body.branchName === "string" ? body.branchName : undefined;
+        const { result, task } = await this.runtime.orchestrator.promoteTaskBranch(taskId, branchName);
+        if (!result.ok) {
+          sendJson(res, 409, { ok: false, result, task, error: result.error });
+          return;
+        }
+        sendJson(res, 200, { ok: true, result, task });
         return;
       }
 

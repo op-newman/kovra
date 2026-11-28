@@ -1,16 +1,20 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type {
+  ApplyLocalResult,
   BranchIntegrationResult,
   CheckpointCaptureResult,
   MergeResult,
+  PrepareWorktreeOptions,
+  PromoteBranchResult,
   RunDiffResult,
   VerificationResult,
   WorkspaceAdapter,
+  WorkspaceProjectConfig,
   WorkspaceSnapshot,
 } from "../../core/src/index.ts";
 
@@ -49,6 +53,7 @@ export class GitWorktreeManager implements WorkspaceAdapter {
   private readonly worktreesRoot?: string;
   private readonly useIsolatedWorktree: boolean;
   private readonly maxDiffChars: number;
+  private readonly assignedPorts = new Map<string, number>();
 
   constructor(options: GitWorktreeManagerOptions = {}) {
     this.worktreesRoot = options.worktreesRoot;
@@ -56,12 +61,205 @@ export class GitWorktreeManager implements WorkspaceAdapter {
     this.maxDiffChars = options.maxDiffChars ?? 6000;
   }
 
+  getWorkspaceProjectConfig(repoPath: string): {
+    config: WorkspaceProjectConfig;
+    hasConfigFile: boolean;
+    hasWorktreeInclude: boolean;
+    worktreeIncludeEntries: string[];
+  } {
+    const absRepo = resolve(repoPath);
+    const cfgPath = join(absRepo, ".kovra", "workspace.json");
+    const includePath = join(absRepo, ".worktreeinclude");
+
+    let config: WorkspaceProjectConfig = {};
+    let hasConfigFile = false;
+    if (existsSync(cfgPath)) {
+      hasConfigFile = true;
+      try {
+        config = JSON.parse(readFileSync(cfgPath, "utf8")) as WorkspaceProjectConfig;
+      } catch {
+        config = {};
+      }
+    }
+
+    let hasWorktreeInclude = false;
+    const worktreeIncludeEntries: string[] = [];
+    if (existsSync(includePath)) {
+      hasWorktreeInclude = true;
+      try {
+        const lines = readFileSync(includePath, "utf8").split(/\r?\n/);
+        for (const raw of lines) {
+          const trimmed = raw.trim();
+          if (!trimmed || trimmed.startsWith("#")) continue;
+          worktreeIncludeEntries.push(trimmed);
+        }
+      } catch {
+        // ignore unreadable .worktreeinclude
+      }
+    }
+
+    return { config, hasConfigFile, hasWorktreeInclude, worktreeIncludeEntries };
+  }
+
+  allocatePort(repoPath: string, taskId: string): number {
+    const existing = this.assignedPorts.get(taskId);
+    if (existing !== undefined) return existing;
+    const { config } = this.getWorkspaceProjectConfig(repoPath);
+    const basePort = Math.max(1024, Math.min(60000, config.basePort ?? 4400));
+    const used = new Set(this.assignedPorts.values());
+    let candidate = basePort;
+    while (used.has(candidate)) {
+      candidate += 2; // reserve candidate + (candidate+1) per workspace
+    }
+    this.assignedPorts.set(taskId, candidate);
+    return candidate;
+  }
+
+  releasePort(taskId: string): void {
+    this.assignedPorts.delete(taskId);
+  }
+
+  private async runShellCommand(
+    cwd: string,
+    command: string,
+    env: Record<string, string>,
+    timeoutMs = 120_000,
+  ): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+    return new Promise((resolvePromise) => {
+      const child = spawn(command, {
+        cwd,
+        shell: true,
+        windowsHide: true,
+        env: { ...process.env, ...env },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "";
+      let stderr = "";
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          child.kill("SIGTERM");
+          resolvePromise({ ok: false, stdout, stderr: `${stderr}\nCommand timed out`.trim() });
+        }
+      }, timeoutMs);
+      child.stdout?.on("data", (c: Buffer) => {
+        stdout += c.toString("utf8");
+      });
+      child.stderr?.on("data", (c: Buffer) => {
+        stderr += c.toString("utf8");
+      });
+      child.on("error", (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolvePromise({ ok: false, stdout, stderr: err.message });
+      });
+      child.on("close", (code) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolvePromise({ ok: (code ?? 1) === 0, stdout, stderr });
+      });
+    });
+  }
+
+  private async bootstrapWorktree(
+    absRepo: string,
+    worktreePath: string,
+    port: number,
+  ): Promise<boolean> {
+    const { config, hasConfigFile, hasWorktreeInclude, worktreeIncludeEntries } =
+      this.getWorkspaceProjectConfig(absRepo);
+    if (!hasConfigFile && !hasWorktreeInclude) {
+      return false;
+    }
+
+    let touched = false;
+    const filesToCopy = new Set<string>([
+      ...worktreeIncludeEntries,
+      ...(Array.isArray(config.includeFiles) ? config.includeFiles : []),
+    ]);
+
+    for (const rel of filesToCopy) {
+      const cleanRel = rel.replace(/^[/\\]+/, "");
+      if (!cleanRel || cleanRel.includes("..")) continue;
+      const src = join(absRepo, cleanRel);
+      const dst = join(worktreePath, cleanRel);
+      if (!existsSync(src) || existsSync(dst)) continue;
+      try {
+        mkdirSync(dirname(dst), { recursive: true });
+        cpSync(src, dst, { recursive: true });
+        touched = true;
+      } catch {
+        // best-effort copy of gitignored local file
+      }
+    }
+
+    const symlinks = Array.isArray(config.symlinks) ? config.symlinks : [];
+    for (const rel of symlinks) {
+      const cleanRel = rel.replace(/^[/\\]+/, "");
+      if (!cleanRel || cleanRel.includes("..")) continue;
+      const src = join(absRepo, cleanRel);
+      const dst = join(worktreePath, cleanRel);
+      if (!existsSync(src) || existsSync(dst)) continue;
+      try {
+        mkdirSync(dirname(dst), { recursive: true });
+        const st = statSync(src);
+        const type = st.isDirectory() ? (process.platform === "win32" ? "junction" : "dir") : "file";
+        try {
+          symlinkSync(src, dst, type);
+        } catch {
+          // Graceful fallback when OS/sandbox restricts directory junctions or symlinks
+          cpSync(src, dst, { recursive: true });
+        }
+        touched = true;
+      } catch {
+        // best-effort symlink/copy
+      }
+    }
+
+    const setupSpec =
+      process.platform === "win32"
+        ? (config.setupWindows ?? config.setup)
+        : (config.setupUnix ?? config.setup);
+    const setupCmds = Array.isArray(setupSpec)
+      ? setupSpec
+      : typeof setupSpec === "string" && setupSpec.trim()
+        ? [setupSpec]
+        : [];
+
+    if (setupCmds.length > 0) {
+      const env = {
+        KOVRA_ROOT_PATH: absRepo,
+        KOVRA_WORKSPACE_PATH: worktreePath,
+        KOVRA_PORT: String(port),
+        KOVRA_PORT_SECONDARY: String(port + 1),
+      };
+      for (const cmd of setupCmds) {
+        await this.runShellCommand(worktreePath, cmd, env);
+        touched = true;
+      }
+    }
+
+    return touched;
+  }
+
   async prepareWorktree(
     repoPath: string,
     taskId: string,
     baseBranch?: string,
-  ): Promise<{ worktreePath: string; branchName: string; isGitRepo: boolean }> {
+    options?: PrepareWorktreeOptions,
+  ): Promise<{
+    worktreePath: string;
+    branchName: string;
+    isGitRepo: boolean;
+    detachedHead?: boolean;
+    port?: number;
+    bootstrapped?: boolean;
+  }> {
     const absRepo = resolve(repoPath);
+    const mode = options?.mode ?? "isolated";
     const gitCheck = await runGit(absRepo, ["rev-parse", "--is-inside-work-tree"]);
     const isGitRepo = gitCheck.ok && gitCheck.stdout.trim() === "true";
 
@@ -70,41 +268,53 @@ export class GitWorktreeManager implements WorkspaceAdapter {
         worktreePath: absRepo,
         branchName: "local-nogit",
         isGitRepo: false,
+        detachedHead: false,
       };
     }
 
     const headCheck = await runGit(absRepo, ["rev-parse", "--verify", "HEAD"]);
-    if (!headCheck.ok || !this.useIsolatedWorktree) {
+    if (!headCheck.ok || !this.useIsolatedWorktree || mode === "local-readonly" || mode === "local-inplace") {
       const currentBranch = await runGit(absRepo, ["rev-parse", "--abbrev-ref", "HEAD"]);
       return {
         worktreePath: absRepo,
         branchName: currentBranch.ok ? currentBranch.stdout.trim() : "HEAD",
         isGitRepo: true,
+        detachedHead: false,
       };
     }
 
-    const branchName = `kovra/${taskId}`;
+    const detached = options?.detached === true;
+    const branchName = detached ? "detached" : `kovra/${taskId}`;
     const rootDir = this.worktreesRoot ?? join(absRepo, ".kovra", "worktrees");
     mkdirSync(rootDir, { recursive: true });
     const worktreePath = join(rootDir, taskId);
+    const port = options?.port ?? this.allocatePort(absRepo, taskId);
 
     if (existsSync(worktreePath)) {
-      return { worktreePath, branchName, isGitRepo: true };
+      return { worktreePath, branchName, isGitRepo: true, detachedHead: detached, port, bootstrapped: false };
     }
 
     const ref = baseBranch ?? "HEAD";
-    const addResult = await runGit(absRepo, ["worktree", "add", "-b", branchName, worktreePath, ref]);
-    if (!addResult.ok) {
-      // Fallback: if branch already exists, attach without -b.
-      const attachResult = await runGit(absRepo, ["worktree", "add", worktreePath, branchName]);
-      if (!attachResult.ok) {
-        throw new Error(
-          `Failed to create git worktree at ${worktreePath}: ${addResult.stderr || attachResult.stderr}`,
-        );
+    if (detached) {
+      const addResult = await runGit(absRepo, ["worktree", "add", "--detach", worktreePath, ref]);
+      if (!addResult.ok) {
+        throw new Error(`Failed to create detached git worktree at ${worktreePath}: ${addResult.stderr}`);
+      }
+    } else {
+      const addResult = await runGit(absRepo, ["worktree", "add", "-b", branchName, worktreePath, ref]);
+      if (!addResult.ok) {
+        // Fallback: if branch already exists, attach without -b.
+        const attachResult = await runGit(absRepo, ["worktree", "add", worktreePath, branchName]);
+        if (!attachResult.ok) {
+          throw new Error(
+            `Failed to create git worktree at ${worktreePath}: ${addResult.stderr || attachResult.stderr}`,
+          );
+        }
       }
     }
 
-    return { worktreePath, branchName, isGitRepo: true };
+    const bootstrapped = await this.bootstrapWorktree(absRepo, worktreePath, port);
+    return { worktreePath, branchName, isGitRepo: true, detachedHead: detached, port, bootstrapped };
   }
 
   async captureSnapshot(
@@ -183,9 +393,9 @@ export class GitWorktreeManager implements WorkspaceAdapter {
     let combinedStat = [statRes.stdout.trim(), ...untrackedStatLines].filter(Boolean).join("\n");
     let rawDiff = [diffRes.stdout.trim(), ...untrackedDiffs].filter(Boolean).join("\n\n");
 
-    // If working tree is clean on a kovra/* branch (e.g. integrated DAG parent with committed child merges),
+    // If working tree is clean on a kovra/* or detached isolated worktree,
     // compute the cumulative diff against main/master merge-base so reviewers see the full integrated work.
-    if (!rawDiff && branchName.startsWith("kovra/")) {
+    if (!rawDiff && (branchName.startsWith("kovra/") || branchName === "detached" || branchName === "HEAD")) {
       for (const candidate of ["main", "master"]) {
         const baseRes = await runGit(absPath, ["merge-base", "HEAD", candidate]);
         if (baseRes.ok && baseRes.stdout.trim()) {
@@ -233,6 +443,7 @@ export class GitWorktreeManager implements WorkspaceAdapter {
     worktreePath: string,
     command: string,
     timeoutMs = 120_000,
+    envOverrides?: Record<string, string>,
   ): Promise<VerificationResult> {
     const startedAt = Date.now();
     return new Promise<VerificationResult>((resolvePromise) => {
@@ -240,6 +451,7 @@ export class GitWorktreeManager implements WorkspaceAdapter {
         cwd: worktreePath,
         shell: true,
         windowsHide: true,
+        env: envOverrides ? { ...process.env, ...envOverrides } : process.env,
         stdio: ["ignore", "pipe", "pipe"],
       });
 
@@ -316,13 +528,17 @@ export class GitWorktreeManager implements WorkspaceAdapter {
     const branchRes = await runGit(absRepo, ["rev-parse", "--abbrev-ref", "HEAD"]);
     const targetBranch = branchRes.ok ? branchRes.stdout.trim() : "main";
 
-    if (absRepo === absWt || !options.branchName.startsWith("kovra/")) {
+    const isIsolatedBranch =
+      options.branchName.startsWith("kovra/") ||
+      options.branchName === "detached" ||
+      options.branchName === "HEAD";
+    if (absRepo === absWt || !isIsolatedBranch) {
       return {
         ok: false,
         sourceBranch: options.branchName,
         targetBranch,
         cleanedUp: false,
-        error: "Task is not running in an isolated kovra/ Git worktree.",
+        error: "Task is not running in an isolated Kovra Git worktree.",
       };
     }
 
@@ -385,7 +601,22 @@ export class GitWorktreeManager implements WorkspaceAdapter {
       }
     }
 
-    // Perform clean no-ff merge onto main branch.
+    // Perform clean no-ff merge onto main branch (supports both named kovra/* branches and detached HEAD commits).
+    let mergeRef = options.branchName;
+    if (options.branchName === "detached" || options.branchName === "HEAD") {
+      const wtHead = await runGit(absWt, ["rev-parse", "HEAD"]);
+      if (!wtHead.ok || !wtHead.stdout.trim()) {
+        return {
+          ok: false,
+          sourceBranch: options.branchName,
+          targetBranch,
+          cleanedUp: false,
+          error: "Failed to resolve detached worktree HEAD commit for merge.",
+        };
+      }
+      mergeRef = wtHead.stdout.trim();
+    }
+
     const mergeRes = await runGit(absRepo, [
       "-c",
       "user.name=Kovra",
@@ -393,7 +624,7 @@ export class GitWorktreeManager implements WorkspaceAdapter {
       "user.email=kovra@local",
       "merge",
       "--no-ff",
-      options.branchName,
+      mergeRef,
       "-m",
       `Merge ${options.branchName}: ${options.commitMessage}`,
     ]);
@@ -866,21 +1097,214 @@ export class GitWorktreeManager implements WorkspaceAdapter {
     return { ok: true };
   }
 
+  /**
+   * Returns true if the isolated worktree has uncommitted/untracked changes (ignoring `.kovra`)
+   * OR has commits ahead of the base branch (main/master). Used for Zero-Diff Auto-GC.
+   */
+  async hasWorkspaceChanges(worktreePath: string, baseBranch?: string): Promise<boolean> {
+    const absWt = resolve(worktreePath);
+    if (!existsSync(absWt)) return false;
+
+    const statusRes = await runGit(absWt, ["status", "--porcelain"]);
+    const dirtyLines = statusRes.stdout
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.endsWith(".kovra") && !l.includes(".kovra/"));
+    if (dirtyLines.length > 0) return true;
+
+    const candidates = baseBranch ? [baseBranch, "main", "master"] : ["main", "master"];
+    for (const candidate of candidates) {
+      const baseRes = await runGit(absWt, ["merge-base", "HEAD", candidate]);
+      if (baseRes.ok && baseRes.stdout.trim()) {
+        const headRes = await runGit(absWt, ["rev-parse", "HEAD"]);
+        if (headRes.ok && headRes.stdout.trim() !== baseRes.stdout.trim()) {
+          return true;
+        }
+        return false;
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Codex-style "Apply to Local": safely previews an isolated worktree's changes onto the main repository
+   * working directory without committing or merging branches, after capturing a Hidden-Ref safety checkpoint
+   * on the main repo so the user can always revert in 1 click.
+   */
+  async applyWorktreeToLocal(options: {
+    repoPath: string;
+    worktreePath: string;
+    branchName: string;
+    taskId: string;
+  }): Promise<ApplyLocalResult> {
+    const absRepo = resolve(options.repoPath);
+    const absWt = resolve(options.worktreePath);
+    if (absRepo === absWt) {
+      return { ok: false, appliedFiles: [], error: "Task is already running in the local workspace." };
+    }
+    if (!existsSync(absWt)) {
+      return { ok: false, appliedFiles: [], error: `Worktree directory does not exist: ${absWt}` };
+    }
+
+    // 1. Capture safety Hidden-Ref Checkpoint on main repo BEFORE touching any files.
+    const backupName = `pre-apply-${options.taskId}-${Date.now()}`;
+    const backup = await this.captureCheckpoint({
+      worktreePath: absRepo,
+      taskId: "local",
+      checkpointName: backupName,
+      message: `kovra pre-apply safety snapshot before applying ${options.taskId}`,
+    });
+    if (!backup.ok || !backup.ref) {
+      return {
+        ok: false,
+        appliedFiles: [],
+        error: `Failed to capture safety checkpoint on local repo: ${backup.error ?? "unknown"}`,
+      };
+    }
+
+    // 2. Capture full snapshot (including untracked files) of the isolated worktree.
+    const srcSnap = await this.captureCheckpoint({
+      worktreePath: absWt,
+      taskId: options.taskId,
+      checkpointName: `apply-src-${Date.now()}`,
+      message: `kovra apply snapshot for ${options.taskId}`,
+    });
+    if (!srcSnap.ok || !srcSnap.ref) {
+      return {
+        ok: false,
+        appliedFiles: [],
+        backupCheckpointRef: backup.ref,
+        error: `Failed to snapshot source worktree: ${srcSnap.error ?? "unknown"}`,
+      };
+    }
+
+    // 3. Find merge-base between source worktree HEAD and local main repo HEAD.
+    const localHead = await runGit(absRepo, ["rev-parse", "HEAD"]);
+    const baseRes = localHead.ok
+      ? await runGit(absWt, ["merge-base", "HEAD", localHead.stdout.trim()])
+      : { ok: false, stdout: "", stderr: "" };
+    const baseSha = baseRes.ok && baseRes.stdout.trim() ? baseRes.stdout.trim() : "HEAD";
+
+    const [namesRes, patchRes] = await Promise.all([
+      runGit(absRepo, ["diff", "--name-only", baseSha, srcSnap.ref]),
+      runGit(absRepo, ["diff", "--binary", baseSha, srcSnap.ref]),
+    ]);
+
+    const appliedFiles = namesRes.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter((s) => Boolean(s) && !s.startsWith(".kovra/"));
+
+    if (appliedFiles.length === 0 || !patchRes.stdout.trim()) {
+      return {
+        ok: true,
+        appliedFiles: [],
+        backupCheckpointRef: backup.ref,
+      };
+    }
+
+    // 4. Write patch to temp file and apply cleanly with 3-way fallback.
+    const patchFile = join(tmpdir(), `kovra-apply-${randomUUID().slice(0, 10)}.patch`);
+    try {
+      const { writeFileSync } = await import("node:fs");
+      writeFileSync(patchFile, patchRes.stdout, "utf8");
+      const applyRes = await runGit(absRepo, ["apply", "--3way", "--whitespace=nowarn", patchFile]);
+      if (!applyRes.ok) {
+        // Restore main repo cleanly if partial apply failed
+        await this.restoreCheckpoint(absRepo, backup.ref);
+        return {
+          ok: false,
+          appliedFiles: [],
+          backupCheckpointRef: backup.ref,
+          error: `Apply conflict (reverted local workspace cleanly): ${applyRes.stderr || applyRes.stdout}`,
+        };
+      }
+      // Reset index so applied edits appear cleanly as unstaged working tree changes in IDE
+      await runGit(absRepo, ["reset", "--mixed", "HEAD"]);
+      return {
+        ok: true,
+        appliedFiles,
+        backupCheckpointRef: backup.ref,
+      };
+    } finally {
+      try {
+        if (existsSync(patchFile)) unlinkSync(patchFile);
+      } catch {
+        // best-effort temp cleanup
+      }
+    }
+  }
+
+  /**
+   * Codex-style "Create branch here": promotes a detached-HEAD isolated worktree to a named Git branch.
+   */
+  async promoteDetachedToBranch(options: {
+    repoPath: string;
+    worktreePath: string;
+    branchName: string;
+  }): Promise<PromoteBranchResult> {
+    const absWt = resolve(options.worktreePath);
+    if (!existsSync(absWt)) {
+      return { ok: false, error: `Worktree does not exist: ${absWt}` };
+    }
+    const prevRes = await runGit(absWt, ["rev-parse", "--abbrev-ref", "HEAD"]);
+    const previousBranch = prevRes.ok ? prevRes.stdout.trim() : "HEAD";
+    const safeName = options.branchName.trim().replace(/\s+/g, "-");
+    if (!safeName) {
+      return { ok: false, error: "Branch name must not be empty." };
+    }
+    const createRes = await runGit(absWt, ["checkout", "-b", safeName]);
+    if (!createRes.ok) {
+      return { ok: false, error: createRes.stderr || createRes.stdout || `Failed to create branch ${safeName}` };
+    }
+    return { ok: true, branchName: safeName, previousBranch };
+  }
+
   async removeWorktree(repoPath: string, worktreePath: string, branchName?: string): Promise<void> {
     const absRepo = resolve(repoPath);
     const absWt = resolve(worktreePath);
+    const derivedTaskId =
+      branchName && branchName.startsWith("kovra/")
+        ? branchName.slice("kovra/".length)
+        : absRepo !== absWt
+          ? basename(absWt)
+          : undefined;
+
+    // Run optional `.kovra/workspace.json` archive hook right before removal.
+    if (absRepo !== absWt && existsSync(absWt)) {
+      const { config } = this.getWorkspaceProjectConfig(absRepo);
+      const archiveCmds = Array.isArray(config.archive)
+        ? config.archive
+        : typeof config.archive === "string" && config.archive.trim()
+          ? [config.archive]
+          : [];
+      const port = derivedTaskId ? this.assignedPorts.get(derivedTaskId) : undefined;
+      for (const cmd of archiveCmds) {
+        await this.runShellCommand(absWt, cmd, {
+          KOVRA_ROOT_PATH: absRepo,
+          KOVRA_WORKSPACE_PATH: absWt,
+          KOVRA_PORT: String(port ?? ""),
+        });
+      }
+    }
+
     if (absRepo !== absWt) {
       await runGit(absRepo, ["worktree", "remove", "--force", absWt]);
       await runGit(absRepo, ["worktree", "prune"]);
     }
+    if (derivedTaskId) {
+      this.releasePort(derivedTaskId);
+    }
     if (branchName && branchName.startsWith("kovra/")) {
       await runGit(absRepo, ["branch", "-D", branchName]);
-      // Clean up any hidden checkpoint refs belonging to this taskId.
-      const taskId = branchName.slice("kovra/".length).replace(/[^a-zA-Z0-9._-]/g, "_");
+    }
+    if (derivedTaskId) {
+      // Clean up any hidden checkpoint refs belonging to this taskId (works for both named and detached worktrees).
+      const safeTask = derivedTaskId.replace(/[^a-zA-Z0-9._-]/g, "_");
       const refsRes = await runGit(absRepo, [
         "for-each-ref",
         "--format=%(refname)",
-        `refs/kovra/checkpoints/${taskId}/`,
+        `refs/kovra/checkpoints/${safeTask}/`,
       ]);
       if (refsRes.ok) {
         for (const ref of refsRes.stdout

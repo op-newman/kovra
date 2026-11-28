@@ -43,6 +43,46 @@ export type PermissionMode =
   | "workspace-write"
   | "full-auto";
 
+export type WorkspaceMode =
+  | "local-readonly"
+  | "local-inplace"
+  | "isolated";
+
+export interface WorkspaceProjectConfig {
+  /** Extra gitignored files/dirs copied from main repo into new isolated worktrees (in addition to `.worktreeinclude`). */
+  includeFiles?: string[];
+  /** Relative directories symlinked/junctioned from main repo into isolated worktrees (e.g. `["node_modules"]`). */
+  symlinks?: string[];
+  /** Setup commands run inside a newly provisioned isolated worktree. */
+  setup?: string | string[];
+  setupUnix?: string | string[];
+  setupWindows?: string | string[];
+  /** Archive/teardown commands run right before an isolated worktree is removed. */
+  archive?: string | string[];
+  /** Base port for dynamic per-workspace `$KOVRA_PORT` allocation (default 4400). */
+  basePort?: number;
+}
+
+export interface PrepareWorktreeOptions {
+  mode?: WorkspaceMode;
+  detached?: boolean;
+  port?: number;
+}
+
+export interface ApplyLocalResult {
+  ok: boolean;
+  appliedFiles: string[];
+  backupCheckpointRef?: string;
+  error?: string;
+}
+
+export interface PromoteBranchResult {
+  ok: boolean;
+  branchName?: string;
+  previousBranch?: string;
+  error?: string;
+}
+
 export type RoutingStrategy =
   | "priority"
   | "cost-first"
@@ -204,6 +244,9 @@ export interface TaskLedger {
   repoPath: string;
   worktreePath: string;
   branchName: string;
+  workspaceMode?: WorkspaceMode;
+  workspacePort?: number;
+  detachedHead?: boolean;
   goal: string;
   acceptanceCriteria: string[];
   verifyCommand?: string;
@@ -280,6 +323,8 @@ export interface WorkerRunInput {
   model?: string;
   reasoningEffort?: string;
   maxBudgetUsd?: number;
+  /** Extra workspace environment variables (e.g. KOVRA_PORT, KOVRA_ROOT_PATH, KOVRA_WORKSPACE_PATH). */
+  env?: Record<string, string>;
   signal: AbortSignal;
 }
 
@@ -328,17 +373,50 @@ export interface BranchIntegrationResult {
 }
 
 export interface WorkspaceAdapter {
-  prepareWorktree(repoPath: string, taskId: string, baseBranch?: string): Promise<{
+  prepareWorktree(
+    repoPath: string,
+    taskId: string,
+    baseBranch?: string,
+    options?: PrepareWorktreeOptions,
+  ): Promise<{
     worktreePath: string;
     branchName: string;
     isGitRepo: boolean;
+    detachedHead?: boolean;
+    port?: number;
+    bootstrapped?: boolean;
   }>;
   captureSnapshot(
     worktreePath: string,
     branchName: string,
     lastVerification?: VerificationResult,
   ): Promise<WorkspaceSnapshot>;
-  runVerification(worktreePath: string, command: string, timeoutMs?: number): Promise<VerificationResult>;
+  runVerification(
+    worktreePath: string,
+    command: string,
+    timeoutMs?: number,
+    env?: Record<string, string>,
+  ): Promise<VerificationResult>;
+  hasWorkspaceChanges?(worktreePath: string, baseBranch?: string): Promise<boolean>;
+  applyWorktreeToLocal?(options: {
+    repoPath: string;
+    worktreePath: string;
+    branchName: string;
+    taskId: string;
+  }): Promise<ApplyLocalResult>;
+  promoteDetachedToBranch?(options: {
+    repoPath: string;
+    worktreePath: string;
+    branchName: string;
+  }): Promise<PromoteBranchResult>;
+  allocatePort?(repoPath: string, taskId: string): number;
+  releasePort?(taskId: string): void;
+  getWorkspaceProjectConfig?(repoPath: string): {
+    config: WorkspaceProjectConfig;
+    hasConfigFile: boolean;
+    hasWorktreeInclude: boolean;
+    worktreeIncludeEntries: string[];
+  };
   mergeWorktree(options: {
     repoPath: string;
     worktreePath: string;
@@ -402,6 +480,9 @@ export interface KovraSystemEvent {
     | "task.cancelled"
     | "task.recovered"
     | "task.merged"
+    | "workspace.applied_local"
+    | "workspace.branch_created"
+    | "workspace.auto_cleaned"
     | "dag.created"
     | "dag.node_unblocked"
     | "dag.node_integrated"

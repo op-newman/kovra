@@ -7,6 +7,8 @@ const state = {
   drivers: [],
   tasks: [],
   tasksById: {},
+  workspacesData: null,
+  lastLocalApply: null,
   activeWorkers: [],
   liveTickerByTask: {},
   drawerOpen: false,
@@ -133,6 +135,31 @@ function statusLabel(status) {
   return map[status] || status;
 }
 
+function workspaceModeBadge(t) {
+  const mode = t.workspaceMode || (t.worktreePath && t.worktreePath === t.repoPath ? "local-inplace" : "isolated");
+  const portPill = t.workspacePort ? `<span class="ws-pill ws-port" title="动态分配的独立工作区端口 KOVRA_PORT">:${esc(String(t.workspacePort))}</span>` : "";
+  if (mode === "local-readonly") {
+    return `<span class="ws-pill ws-ro" title="共享主目录只读执行（零 Worktree 开销）">Local 只读</span>`;
+  }
+  if (mode === "local-inplace") {
+    return `<span class="ws-pill ws-inplace" title="主目录就地协作（带隐形快照保底回滚）">Local 就地</span>`;
+  }
+  if (t.detachedHead || t.branchName === "detached") {
+    return `<span class="ws-pill ws-detached" title="Detached HEAD 隔离工作区（不污染分支表）">Detached</span>${portPill}`;
+  }
+  return `<span class="ws-pill ws-isolated" title="独立 Git Worktree 沙箱">隔离</span>${portPill}`;
+}
+
+function isIsolatedWorktreeTask(t) {
+  const mode = t.workspaceMode || (t.worktreePath && t.worktreePath === t.repoPath ? "local-inplace" : "isolated");
+  return (
+    mode === "isolated" &&
+    Boolean(t.worktreePath) &&
+    t.worktreePath !== t.repoPath &&
+    (t.branchName?.startsWith("kovra/") || t.branchName === "detached" || t.detachedHead === true)
+  );
+}
+
 async function api(path, opts = {}) {
   const res = await fetch(path, {
     headers: { "Content-Type": "application/json" },
@@ -145,16 +172,18 @@ async function api(path, opts = {}) {
 
 async function refreshAll(opts = {}) {
   try {
-    const [brainRes, drvRes, taskRes] = await Promise.all([
+    const [brainRes, drvRes, taskRes, wsRes] = await Promise.all([
       api("/brain/state"),
       api("/drivers"),
       api("/tasks"),
+      api("/workspaces").catch(() => null),
     ]);
     state.repoPath = brainRes.repoPath || "";
     state.brainConfig = brainRes.config;
     state.messages = brainRes.messages || [];
     state.drivers = drvRes.drivers || [];
     state.tasks = taskRes.tasks || [];
+    state.workspacesData = wsRes;
     state.activeWorkers = taskRes.activeWorkers || brainRes.activeWorkers || [];
     state.tasksById = {};
     for (const t of state.tasks) state.tasksById[t.id] = t;
@@ -288,8 +317,10 @@ function renderFocusTaskCard(task, opts = {}) {
   const children = getDagChildren(task.id);
   const isDagParent = children.length > 0;
   const openEsc = (task.escalations || []).find((e) => e.status === "OPEN");
-  const canMerge =
-    task.status === "READY_FOR_HUMAN" && task.branchName && task.branchName.startsWith("kovra/");
+  const isolatedWt = isIsolatedWorktreeTask(task);
+  const canMerge = task.status === "READY_FOR_HUMAN" && isolatedWt;
+  const canApply = !active && isolatedWt && !task.parentTaskId;
+  const canCreateBranch = !active && isolatedWt && (task.detachedHead || task.branchName === "detached");
   const cardStateCls = openEsc
     ? "state-approval"
     : active
@@ -341,6 +372,7 @@ function renderFocusTaskCard(task, opts = {}) {
     <div class="focus-card-row">
       <div class="focus-card-left">
         <span class="status-tag ${statusTagClass(task.status)}">${statusLabel(task.status)}</span>
+        ${workspaceModeBadge(task)}
         ${agentBadge}
         <span class="focus-card-title" title="${esc(task.goal)}">${esc(task.goal)}</span>
       </div>
@@ -348,6 +380,8 @@ function renderFocusTaskCard(task, opts = {}) {
         ${active ? `<button type="button" class="btn-xs btn-danger" onclick="window.cancelTask('${esc(task.id)}')">■ 停止</button>` : ""}
         <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(task.id)}','session')">查看过程</button>
         <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(task.id)}','diff')">Diff</button>
+        ${canApply && !opts.hideMerge ? `<button type="button" class="btn-xs" title="将改动预览应用到主目录（自动拍安全快照可一键撤回）" onclick="window.applyTaskToLocal('${esc(task.id)}')">↙ 应用到本地</button>` : ""}
+        ${canCreateBranch && !opts.hideMerge ? `<button type="button" class="btn-xs" title="从 Detached HEAD 创建具名 Git 分支" onclick="window.promoteTaskBranch('${esc(task.id)}')">⎇ 建分支</button>` : ""}
         ${canMerge && !opts.hideMerge ? `<button type="button" class="btn-xs btn-ok" onclick="window.mergeTask('${esc(task.id)}')">✓ 合并</button>` : ""}
       </div>
     </div>
@@ -459,16 +493,33 @@ function renderAttentionStrip() {
     if (t.parentTaskId && activeParentIds.has(t.parentTaskId)) return false;
     return true;
   });
-  if (needsAttention.length === 0) {
+  const applyBanner = state.lastLocalApply
+    ? `<div class="focus-card state-ready">
+        <div class="focus-card-row">
+          <div class="focus-card-left">
+            <span class="ws-pill ws-inplace">本地预览中</span>
+            <span class="focus-card-title">已将 <code>${esc(state.lastLocalApply.taskId)}</code> 的 ${state.lastLocalApply.filesCount} 个文件应用到主目录（可直接 IDE/浏览器试跑）</span>
+          </div>
+          <div class="focus-card-actions">
+            <button type="button" class="btn-xs btn-danger" onclick="window.revertLocalApply()">↺ 撤回本地应用</button>
+            <button type="button" class="btn-subtle" onclick="window.dismissLocalApplyBanner()">知道了</button>
+          </div>
+        </div>
+      </div>`
+    : "";
+
+  if (needsAttention.length === 0 && !applyBanner) {
     els.attentionStrip.classList.add("hidden");
     els.attentionStrip.innerHTML = "";
     return;
   }
   els.attentionStrip.classList.remove("hidden");
-  els.attentionStrip.innerHTML = needsAttention
-    .slice(0, 3)
-    .map((t) => renderFocusTaskCard(t, { hideMerge: true }))
-    .join("");
+  els.attentionStrip.innerHTML =
+    applyBanner +
+    needsAttention
+      .slice(0, 3)
+      .map((t) => renderFocusTaskCard(t, { hideMerge: true }))
+      .join("");
 }
 
 // === Slide-Over Drawer & Rich Agent Inspector ===
@@ -553,8 +604,11 @@ function renderAgentInspector() {
   const activeRun =
     runs.find((r) => r.id === state.selectedRunId) || runs.at(-1) || null;
   const active = isTaskActive(task);
-  const canMerge = task.status === "READY_FOR_HUMAN" && task.branchName?.startsWith("kovra/");
-  const canClean = !active && task.branchName?.startsWith("kovra/");
+  const isolatedWt = isIsolatedWorktreeTask(task);
+  const canMerge = task.status === "READY_FOR_HUMAN" && isolatedWt;
+  const canClean = !active && isolatedWt;
+  const canApply = !active && isolatedWt && !task.parentTaskId;
+  const canCreateBranch = !active && isolatedWt && (task.detachedHead || task.branchName === "detached");
 
   // 1. Agent Overview Header Card
   const dagChildren = getDagChildren(task.id);
@@ -576,12 +630,15 @@ function renderAgentInspector() {
     <div class="focus-card-row">
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
         <span class="status-tag ${statusTagClass(task.status)}">${statusLabel(task.status)}</span>
+        ${workspaceModeBadge(task)}
         <strong style="font-family:var(--mono);font-size:12.5px">${esc(task.dagKey ? `${task.dagKey} · ${task.id}` : task.id)}</strong>
         ${activeRun ? `<span class="agent-badge-mini">${esc(activeRun.driverId)} · ${esc(activeRun.role)}</span>` : ""}
         ${parentLink}
       </div>
       <div style="display:flex;gap:5px;flex-wrap:wrap">
         ${active ? `<button type="button" class="btn-xs btn-danger" onclick="window.cancelTask('${esc(task.id)}')">■ 停止</button>` : ""}
+        ${canApply ? `<button type="button" class="btn-xs" onclick="window.applyTaskToLocal('${esc(task.id)}')">↙ 应用到本地</button>` : ""}
+        ${canCreateBranch ? `<button type="button" class="btn-xs" onclick="window.promoteTaskBranch('${esc(task.id)}')">⎇ 建分支</button>` : ""}
         ${canMerge ? `<button type="button" class="btn-xs btn-ok" onclick="window.mergeTask('${esc(task.id)}')">✓ 合并</button>` : ""}
         <button type="button" class="btn-xs" onclick="window.triggerHandoff('${esc(task.id)}')">接力</button>
         <button type="button" class="btn-xs" onclick="window.triggerConsult('${esc(task.id)}')">跨模型咨询</button>
@@ -898,60 +955,93 @@ function renderCodexSessionStream(task, activeRun) {
   }
 }
 
+function renderDrawerTaskRow(t, isChild = false) {
+  const active = isTaskActive(t);
+  const isolatedWt = isIsolatedWorktreeTask(t);
+  const canMerge = !isChild && t.status === "READY_FOR_HUMAN" && isolatedWt;
+  const canApply = !isChild && !active && isolatedWt;
+  const canCreateBranch = !isChild && !active && isolatedWt && (t.detachedHead || t.branchName === "detached");
+  const canClean = !active && isolatedWt;
+  const runChain =
+    (t.runs || []).map((r) => `${r.driverId}:${statusLabel(r.status)}`).join(" → ") ||
+    (t.status === "BLOCKED" ? "等待上游依赖" : "待运行");
+  const titleTag = isChild ? `↳ ${t.dagKey || t.id}` : t.id;
+  const branchText =
+    t.workspaceMode === "local-readonly"
+      ? "主目录只读（零 Worktree）"
+      : t.workspaceMode === "local-inplace"
+        ? `主目录就地 (${t.branchName || "HEAD"})`
+        : t.branchName || "(已清理/延迟创建)";
+
+  return `<div class="drawer-task-row ${isChild ? "is-child" : ""}">
+    <div class="focus-card-row">
+      <div style="display:flex;align-items:center;gap:5px;flex-wrap:wrap">
+        <span class="drawer-task-meta">${esc(titleTag)}</span>
+        ${!isChild ? workspaceModeBadge(t) : ""}
+      </div>
+      <span class="status-tag ${statusTagClass(t.status)}">${statusLabel(t.status)}</span>
+    </div>
+    <div class="drawer-task-goal">${esc(t.goal)}</div>
+    <div class="drawer-task-meta">${esc(branchText)} · ${esc(runChain)}</div>
+    <div class="drawer-task-actions">
+      ${active ? `<button type="button" class="btn-xs btn-danger" onclick="window.cancelTask('${esc(t.id)}')">■ 停止</button>` : ""}
+      <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(t.id)}','session')">查看过程</button>
+      <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(t.id)}','diff')">Diff</button>
+      ${canApply ? `<button type="button" class="btn-xs" onclick="window.applyTaskToLocal('${esc(t.id)}')">↙ 应用本地</button>` : ""}
+      ${canCreateBranch ? `<button type="button" class="btn-xs" onclick="window.promoteTaskBranch('${esc(t.id)}')">⎇ 建分支</button>` : ""}
+      ${canMerge ? `<button type="button" class="btn-xs btn-ok" onclick="window.mergeTask('${esc(t.id)}')">✓ 合并</button>` : ""}
+      ${canClean ? `<button type="button" class="btn-subtle" onclick="window.cleanupWorktree('${esc(t.id)}')">清理</button>` : ""}
+    </div>
+  </div>`;
+}
+
 function renderDrawerTasks() {
-  els.drawerTaskCount.textContent = `${state.tasks.length} 个任务`;
   const runningCount = state.tasks.filter(isTaskActive).length;
   els.btnStopAll.classList.toggle("hidden", runningCount === 0);
 
+  const topTasks = state.tasks.filter((t) => !(t.parentTaskId && state.tasksById[t.parentTaskId]));
+  const isolatedTop = [];
+  const localTop = [];
+  for (const t of topTasks) {
+    const mode = t.workspaceMode || (t.worktreePath && t.worktreePath === t.repoPath ? "local-inplace" : "isolated");
+    if (mode === "local-readonly" || mode === "local-inplace") localTop.push(t);
+    else isolatedTop.push(t);
+  }
+
+  const activeIsolatedCount = isolatedTop.filter(isIsolatedWorktreeTask).length;
+  els.drawerTaskCount.textContent = `${activeIsolatedCount} 个隔离工作区 · ${state.tasks.length} 任务`;
+
   if (state.tasks.length === 0) {
-    els.drawerTaskList.innerHTML = `<div class="empty-hint">暂无任务记录。</div>`;
+    els.drawerTaskList.innerHTML = `<div class="empty-hint">暂无工作区记录。只读调研将直接运行在主工作区（零开销），复杂功能开发将自动创建隔离工作区。</div>`;
     return;
   }
 
-  // Group DAG children immediately beneath their parent task for clean visual hierarchy.
-  const ordered = [];
-  const emitted = new Set();
-  for (const t of state.tasks) {
-    if (t.parentTaskId && state.tasksById[t.parentTaskId]) continue;
-    if (emitted.has(t.id)) continue;
-    ordered.push(t);
-    emitted.add(t.id);
-    for (const c of getDagChildren(t.id)) {
-      if (!emitted.has(c.id)) {
-        ordered.push(c);
-        emitted.add(c.id);
-      }
-    }
-  }
-  for (const t of state.tasks) {
-    if (!emitted.has(t.id)) ordered.push(t);
+  const sections = [];
+  const projCfg = state.workspacesData?.projectConfig;
+  if (projCfg && (projCfg.hasConfigFile || projCfg.hasWorktreeInclude)) {
+    const badges = [];
+    if (projCfg.hasWorktreeInclude) badges.push(`.worktreeinclude (${projCfg.worktreeIncludeEntries?.length || 0})`);
+    if (projCfg.hasConfigFile) badges.push(".kovra/workspace.json");
+    sections.push(`<div class="ws-config-banner">环境引导已启用：${esc(badges.join(" · "))}</div>`);
   }
 
-  els.drawerTaskList.innerHTML = ordered
-    .map((t) => {
-      const active = isTaskActive(t);
-      const isChild = Boolean(t.parentTaskId);
-      const canMerge = !isChild && t.status === "READY_FOR_HUMAN" && t.branchName?.startsWith("kovra/");
-      const canClean = !active && t.branchName?.startsWith("kovra/");
-      const runChain = (t.runs || []).map((r) => `${r.driverId}:${statusLabel(r.status)}`).join(" → ") || (t.status === "BLOCKED" ? "等待上游依赖" : "待运行");
-      const titleTag = isChild ? `↳ ${t.dagKey || t.id}` : t.id;
-      return `<div class="drawer-task-row ${isChild ? "is-child" : ""}">
-        <div class="focus-card-row">
-          <span class="drawer-task-meta">${esc(titleTag)}</span>
-          <span class="status-tag ${statusTagClass(t.status)}">${statusLabel(t.status)}</span>
-        </div>
-        <div class="drawer-task-goal">${esc(t.goal)}</div>
-        <div class="drawer-task-meta">${esc(t.branchName || "(延迟建 Worktree)")} · ${esc(runChain)}</div>
-        <div class="drawer-task-actions">
-          ${active ? `<button type="button" class="btn-xs btn-danger" onclick="window.cancelTask('${esc(t.id)}')">■ 停止</button>` : ""}
-          <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(t.id)}','session')">查看过程</button>
-          <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(t.id)}','diff')">Diff</button>
-          ${canMerge ? `<button type="button" class="btn-xs btn-ok" onclick="window.mergeTask('${esc(t.id)}')">✓ 合并</button>` : ""}
-          ${canClean ? `<button type="button" class="btn-subtle" onclick="window.cleanupWorktree('${esc(t.id)}')">清理</button>` : ""}
-        </div>
-      </div>`;
-    })
-    .join("");
+  if (isolatedTop.length > 0) {
+    const rows = [];
+    for (const t of isolatedTop) {
+      rows.push(renderDrawerTaskRow(t, false));
+      for (const c of getDagChildren(t.id)) {
+        rows.push(renderDrawerTaskRow(c, true));
+      }
+    }
+    sections.push(`<div class="ws-section-head">🌿 隔离工作区（Feature / DAG · ${isolatedTop.length}）</div>${rows.join("")}`);
+  }
+
+  if (localTop.length > 0) {
+    const rows = localTop.map((t) => renderDrawerTaskRow(t, false));
+    sections.push(`<div class="ws-section-head">🏠 主工作区（Local 只读 / 就地 · ${localTop.length}）</div>${rows.join("")}`);
+  }
+
+  els.drawerTaskList.innerHTML = sections.join("");
 }
 
 function renderDrawerDrivers() {
@@ -1039,6 +1129,64 @@ window.mergeTask = async (taskId) => {
     await refreshAll();
   } catch (err) {
     alert(`合并被安全闸门拦截：${err.message}`);
+  }
+};
+
+window.applyTaskToLocal = async (taskId) => {
+  if (!confirm(`将 ${taskId} 的改动预览应用到主目录？（Kovra 会先自动拍摄主目录隐形安全快照，随时可一键撤回）`)) return;
+  try {
+    const res = await api(`/tasks/${encodeURIComponent(taskId)}/apply-local`, { method: "POST", body: "{}" });
+    const files = res.result?.appliedFiles || [];
+    if (res.result?.backupCheckpointRef) {
+      state.lastLocalApply = {
+        taskId,
+        backupCheckpointRef: res.result.backupCheckpointRef,
+        filesCount: files.length,
+      };
+    }
+    alert(
+      files.length > 0
+        ? `已成功应用 ${files.length} 个文件到主目录：\n${files.slice(0, 12).join("\n")}${files.length > 12 ? "\n..." : ""}\n\n可随时点击底部“撤回本地应用”一键恢复。`
+        : "该工作区相对于主目录没有文件差异。",
+    );
+    await refreshAll();
+  } catch (err) {
+    alert(`应用到本地失败（主目录已安全保持原状）：${err.message}`);
+  }
+};
+
+window.revertLocalApply = async () => {
+  if (!state.lastLocalApply?.backupCheckpointRef) return;
+  if (!confirm("确定撤回刚应用的预览改动，将主目录恢复到应用前的安全快照吗？")) return;
+  try {
+    await api("/workspaces/revert-local", {
+      method: "POST",
+      body: JSON.stringify({ checkpointRef: state.lastLocalApply.backupCheckpointRef }),
+    });
+    state.lastLocalApply = null;
+    await refreshAll();
+  } catch (err) {
+    alert(`撤回失败：${err.message}`);
+  }
+};
+
+window.dismissLocalApplyBanner = () => {
+  state.lastLocalApply = null;
+  renderAttentionStrip();
+};
+
+window.promoteTaskBranch = async (taskId) => {
+  const name = prompt("从当前 Detached HEAD 创建具名分支（留空默认 kovra/" + taskId + "）：", `kovra/${taskId}`);
+  if (name === null) return;
+  try {
+    const res = await api(`/tasks/${encodeURIComponent(taskId)}/create-branch`, {
+      method: "POST",
+      body: JSON.stringify({ branchName: name.trim() || undefined }),
+    });
+    alert(`已创建分支：${res.result?.branchName}`);
+    await refreshAll();
+  } catch (err) {
+    alert(`创建分支失败：${err.message}`);
   }
 };
 

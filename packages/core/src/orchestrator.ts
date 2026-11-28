@@ -18,6 +18,7 @@ import type { DriverRouter } from "./router.ts";
 import type {
   AgentDriver,
   AgentRole,
+  ApplyLocalResult,
   ConsultationRecord,
   EscalationEntry,
   HandoffPack,
@@ -26,6 +27,7 @@ import type {
   MergeResult,
   NormalizedAgentEvent,
   PermissionMode,
+  PromoteBranchResult,
   RoutingPolicy,
   RunDiffResult,
   RunRecord,
@@ -33,6 +35,7 @@ import type {
   VerificationResult,
   WorkflowStageSpec,
   WorkspaceAdapter,
+  WorkspaceMode,
 } from "./types.ts";
 import { detectWorkspaceOscillation, isQuotaErrorMessage, RunWatchdog } from "./watchdog.ts";
 
@@ -42,6 +45,9 @@ export interface CreateTaskInput {
   acceptanceCriteria?: string[];
   verifyCommand?: string;
   baseBranch?: string;
+  workspaceMode?: WorkspaceMode;
+  detachedHead?: boolean;
+  reuseWorkspaceFromTaskId?: string;
   routingPolicy?: Partial<RoutingPolicy>;
   maxCostUsd?: number;
   maxTurns?: number;
@@ -111,6 +117,29 @@ export class KovraOrchestrator {
     string,
     { controller: AbortController; driver: AgentDriver; runId: string; cancelledByUser?: boolean }
   >();
+  private inPlaceWriteQueue: Promise<void> = Promise.resolve();
+
+  private withInPlaceWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.inPlaceWriteQueue.then(fn, fn);
+    this.inPlaceWriteQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
+  private buildWorkspaceEnv(task: TaskLedger): Record<string, string> {
+    const env: Record<string, string> = {
+      KOVRA_ROOT_PATH: task.repoPath,
+      KOVRA_WORKSPACE_PATH: task.worktreePath || task.repoPath,
+      KOVRA_WORKSPACE_MODE: task.workspaceMode ?? "isolated",
+    };
+    if (task.workspacePort) {
+      env.KOVRA_PORT = String(task.workspacePort);
+      env.KOVRA_PORT_SECONDARY = String(task.workspacePort + 1);
+    }
+    return env;
+  }
 
   constructor(deps: {
     ledger: LedgerStore;
@@ -257,7 +286,32 @@ export class KovraOrchestrator {
     const taskId = `task_${randomUUID().slice(0, 8)}`;
     const now = Date.now();
 
-    const wt = await this.workspace.prepareWorktree(input.repoPath, taskId, input.baseBranch);
+    let worktreePath = input.repoPath;
+    let branchName = "HEAD";
+    let workspaceMode: WorkspaceMode = input.workspaceMode ?? "isolated";
+    let workspacePort: number | undefined;
+    let detachedHead: boolean | undefined = input.detachedHead;
+
+    if (input.reuseWorkspaceFromTaskId) {
+      const donor = this.ledger.getTask(input.reuseWorkspaceFromTaskId);
+      if (!donor || !donor.worktreePath || !existsSync(donor.worktreePath)) {
+        throw new Error(`Cannot reuse workspace from task ${input.reuseWorkspaceFromTaskId}: worktree not available.`);
+      }
+      worktreePath = donor.worktreePath;
+      branchName = donor.branchName;
+      workspaceMode = donor.workspaceMode ?? "isolated";
+      workspacePort = donor.workspacePort;
+      detachedHead = donor.detachedHead;
+    } else {
+      const wt = await this.workspace.prepareWorktree(input.repoPath, taskId, input.baseBranch, {
+        mode: workspaceMode,
+        detached: input.detachedHead,
+      });
+      worktreePath = wt.worktreePath;
+      branchName = wt.branchName;
+      workspacePort = wt.port;
+      detachedHead = wt.detachedHead;
+    }
 
     const routingPolicy: RoutingPolicy = {
       ...this.config.defaultRoutingPolicy,
@@ -269,8 +323,11 @@ export class KovraOrchestrator {
     const task = this.ledger.createTask({
       id: taskId,
       repoPath: input.repoPath,
-      worktreePath: wt.worktreePath,
-      branchName: wt.branchName,
+      worktreePath,
+      branchName,
+      workspaceMode,
+      workspacePort,
+      detachedHead,
       goal: input.goal,
       acceptanceCriteria: input.acceptanceCriteria ?? [],
       verifyCommand: input.verifyCommand,
@@ -290,20 +347,38 @@ export class KovraOrchestrator {
       type: "task.created",
       taskId: task.id,
       timestamp: now,
-      data: { goal: task.goal, worktreePath: task.worktreePath, branchName: task.branchName },
+      data: {
+        goal: task.goal,
+        worktreePath: task.worktreePath,
+        branchName: task.branchName,
+        workspaceMode: task.workspaceMode,
+        workspacePort: task.workspacePort,
+        detachedHead: task.detachedHead,
+      },
     });
 
     return task;
   }
 
   async runTask(taskId: string, options: RunTaskOptions = {}): Promise<TaskLedger> {
+    const initial = this.requireTask(taskId);
+    if (initial.workspaceMode === "local-inplace") {
+      return this.withInPlaceWriteLock(() => this.runTaskInternal(taskId, options));
+    }
+    return this.runTaskInternal(taskId, options);
+  }
+
+  private async runTaskInternal(taskId: string, options: RunTaskOptions = {}): Promise<TaskLedger> {
     let task = await this.ensureTaskWorktree(taskId);
     const role: AgentRole = options.role ?? "implement";
     const maxFailovers = task.routingPolicy.maxFailovers ?? 3;
     const excludedDrivers = new Set<string>(options.excludeDrivers ?? []);
 
     // Run typed `beforeDispatch` extension hooks (may rewrite driver/permission/instruction or block).
-    let effectivePermissionMode: PermissionMode = options.permissionMode ?? this.config.permissionMode;
+    let effectivePermissionMode: PermissionMode =
+      task.workspaceMode === "local-readonly"
+        ? "read-only"
+        : (options.permissionMode ?? this.config.permissionMode);
     let effectiveRoleInstruction = options.roleInstruction;
     let explicitDriverId = options.driverId;
     try {
@@ -404,7 +479,12 @@ export class KovraOrchestrator {
           role !== "research"
         ) {
           this.transitionTaskStatus(taskId, "VERIFYING", null, null);
-          verification = await this.workspace.runVerification(task.worktreePath, task.verifyCommand);
+          verification = await this.workspace.runVerification(
+            task.worktreePath,
+            task.verifyCommand,
+            undefined,
+            this.buildWorkspaceEnv(task),
+          );
           outcome.run.verifiedOk = verification.ok;
           this.ledger.updateRun(outcome.run);
           this.ledger.appendEvent({
@@ -485,6 +565,43 @@ export class KovraOrchestrator {
 
         const nextStatus = verification && !verification.ok ? "FAILED" : "READY_FOR_HUMAN";
         this.transitionTaskStatus(taskId, nextStatus, null, null);
+
+        // Zero-Diff Auto-GC (Claude Code pattern): if a standalone detached/research/review isolated worktree
+        // finished with zero file changes and zero commits ahead of base, reclaim it automatically so disk stays clean.
+        const latestAfter = this.requireTask(taskId);
+        const eligibleForAutoGc =
+          nextStatus === "READY_FOR_HUMAN" &&
+          !latestAfter.parentTaskId &&
+          (latestAfter.workspaceMode ?? "isolated") === "isolated" &&
+          Boolean(latestAfter.worktreePath) &&
+          latestAfter.worktreePath !== latestAfter.repoPath &&
+          (latestAfter.detachedHead === true || role === "research" || role === "review");
+        if (eligibleForAutoGc && this.workspace.hasWorkspaceChanges) {
+          const hasChanges = await this.workspace
+            .hasWorkspaceChanges(latestAfter.worktreePath)
+            .catch(() => true);
+          if (!hasChanges) {
+            await this.workspace
+              .removeWorktree(latestAfter.repoPath, latestAfter.worktreePath, latestAfter.branchName)
+              .catch(() => undefined);
+            this.ledger.updateTaskState(taskId, {
+              worktreePath: "",
+              workspacePort: null,
+            });
+            this.bus.emit({
+              type: "workspace.auto_cleaned",
+              taskId,
+              timestamp: Date.now(),
+              data: {
+                reason: "zero_diff",
+                role,
+                previousWorktreePath: latestAfter.worktreePath,
+                previousBranch: latestAfter.branchName,
+              },
+            });
+          }
+        }
+
         return this.requireTask(taskId);
       }
 
@@ -712,6 +829,9 @@ export class KovraOrchestrator {
 
     if (result.ok) {
       this.transitionTaskStatus(taskId, "DONE", null, null);
+      if (result.cleanedUp) {
+        this.ledger.updateTaskState(taskId, { workspacePort: null });
+      }
       this.bus.emit({
         type: "task.merged",
         taskId,
@@ -721,6 +841,157 @@ export class KovraOrchestrator {
     }
 
     return { result, task: this.requireTask(taskId) };
+  }
+
+  /**
+   * Codex-style "Apply to Local": previews an isolated worktree's changes onto the main repository
+   * working directory after capturing a Hidden-Ref safety checkpoint for 1-click revert.
+   */
+  async applyTaskToLocal(taskId: string): Promise<{ result: ApplyLocalResult; task: TaskLedger }> {
+    const task = this.requireTask(taskId);
+    if (!this.workspace.applyWorktreeToLocal) {
+      throw new Error("Workspace adapter does not support applyWorktreeToLocal.");
+    }
+    const result = await this.withInPlaceWriteLock(() =>
+      this.workspace.applyWorktreeToLocal!({
+        repoPath: task.repoPath,
+        worktreePath: task.worktreePath,
+        branchName: task.branchName,
+        taskId: task.id,
+      }),
+    );
+    this.ledger.appendEvent({
+      taskId,
+      eventType: "workspace.applied_local",
+      payload: result,
+    });
+    if (result.ok) {
+      this.bus.emit({
+        type: "workspace.applied_local",
+        taskId,
+        timestamp: Date.now(),
+        data: result as unknown as Record<string, unknown>,
+      });
+    }
+    return { result, task: this.requireTask(taskId) };
+  }
+
+  /**
+   * Reverts the local main repository back to a safety Hidden-Ref checkpoint captured before `applyTaskToLocal`.
+   */
+  async revertLocalApply(repoPath: string, checkpointRef: string): Promise<{ ok: boolean; error?: string }> {
+    return this.withInPlaceWriteLock(() => this.workspace.restoreCheckpoint(repoPath, checkpointRef));
+  }
+
+  /**
+   * Codex-style "Create branch here": promotes a detached-HEAD isolated worktree to a named Git branch.
+   */
+  async promoteTaskBranch(
+    taskId: string,
+    branchName?: string,
+  ): Promise<{ result: PromoteBranchResult; task: TaskLedger }> {
+    const task = this.requireTask(taskId);
+    if (!this.workspace.promoteDetachedToBranch) {
+      throw new Error("Workspace adapter does not support promoteDetachedToBranch.");
+    }
+    const targetBranch = branchName?.trim() || `kovra/${task.id}`;
+    const result = await this.workspace.promoteDetachedToBranch({
+      repoPath: task.repoPath,
+      worktreePath: task.worktreePath,
+      branchName: targetBranch,
+    });
+    if (result.ok && result.branchName) {
+      this.ledger.updateTaskState(taskId, {
+        branchName: result.branchName,
+        detachedHead: false,
+      });
+      this.bus.emit({
+        type: "workspace.branch_created",
+        taskId,
+        timestamp: Date.now(),
+        data: { branchName: result.branchName, previousBranch: result.previousBranch },
+      });
+    }
+    return { result, task: this.requireTask(taskId) };
+  }
+
+  /**
+   * Returns a Workspace-first overview grouping tasks into the primary Local workspace
+   * and active Isolated Feature/DAG workspaces.
+   */
+  listWorkspaces(repoPath: string): {
+    repoPath: string;
+    projectConfig: ReturnType<NonNullable<WorkspaceAdapter["getWorkspaceProjectConfig"]>> | null;
+    local: {
+      worktreePath: string;
+      readonlyTasks: TaskLedger[];
+      inplaceTasks: TaskLedger[];
+    };
+    isolated: Array<{
+      id: string;
+      worktreePath: string;
+      branchName: string;
+      detachedHead: boolean;
+      port?: number;
+      existsOnDisk: boolean;
+      primaryTask: TaskLedger;
+      tasks: TaskLedger[];
+      dagChildrenCount: number;
+    }>;
+  } {
+    const allTasks = this.ledger.listTasks(100);
+    const readonlyTasks: TaskLedger[] = [];
+    const inplaceTasks: TaskLedger[] = [];
+    const byWorktree = new Map<string, TaskLedger[]>();
+    const childCounts = new Map<string, number>();
+
+    for (const t of allTasks) {
+      if (t.parentTaskId) {
+        childCounts.set(t.parentTaskId, (childCounts.get(t.parentTaskId) ?? 0) + 1);
+      }
+    }
+
+    for (const t of allTasks) {
+      if (t.parentTaskId) continue; // DAG children live under their parent's workspace
+      const mode = t.workspaceMode ?? (t.worktreePath === t.repoPath ? "local-inplace" : "isolated");
+      if (mode === "local-readonly") {
+        readonlyTasks.push(t);
+      } else if (mode === "local-inplace") {
+        inplaceTasks.push(t);
+      } else {
+        const key = t.worktreePath || `cleaned:${t.id}`;
+        const list = byWorktree.get(key) ?? [];
+        list.push(t);
+        byWorktree.set(key, list);
+      }
+    }
+
+    const isolated = [...byWorktree.entries()].map(([wtKey, tasks]) => {
+      const primary = tasks[0];
+      const realPath = wtKey.startsWith("cleaned:") ? "" : wtKey;
+      return {
+        id: primary.id,
+        worktreePath: realPath,
+        branchName: primary.branchName,
+        detachedHead: Boolean(primary.detachedHead || primary.branchName === "detached"),
+        port: primary.workspacePort,
+        existsOnDisk: Boolean(realPath && existsSync(realPath)),
+        primaryTask: primary,
+        tasks,
+        dagChildrenCount: childCounts.get(primary.id) ?? 0,
+      };
+    });
+
+    return {
+      repoPath,
+      projectConfig: this.workspace.getWorkspaceProjectConfig?.(repoPath) ?? null,
+      local: {
+        worktreePath: repoPath,
+        readonlyTasks,
+        inplaceTasks,
+      },
+      isolated,
+    };
   }
 
   async handoffTask(taskId: string, options: HandoffOptions = {}): Promise<{
@@ -1064,7 +1335,12 @@ export class KovraOrchestrator {
       this.transitionTaskStatus(taskId, "VERIFYING", null, null);
     }
 
-    const result = await this.workspace.runVerification(task.worktreePath, cmd);
+    const result = await this.workspace.runVerification(
+      task.worktreePath,
+      cmd,
+      undefined,
+      this.buildWorkspaceEnv(task),
+    );
     this.ledger.appendEvent({
       taskId,
       eventType: "verification",
@@ -1340,6 +1616,7 @@ export class KovraOrchestrator {
         role: params.role,
         permissionMode: params.permissionMode,
         maxBudgetUsd: params.task.budget.maxCostUsd,
+        env: this.buildWorkspaceEnv(params.task),
         signal: controller.signal,
       });
 
@@ -1605,15 +1882,27 @@ export class KovraOrchestrator {
    */
   async ensureTaskWorktree(taskId: string): Promise<TaskLedger> {
     const task = this.requireTask(taskId);
+    if (task.workspaceMode === "local-readonly" || task.workspaceMode === "local-inplace") {
+      if (!task.worktreePath) {
+        this.ledger.updateTaskState(task.id, { worktreePath: task.repoPath });
+        return this.requireTask(task.id);
+      }
+      return task;
+    }
     if (task.worktreePath && existsSync(task.worktreePath)) {
       return task;
     }
     const parent = task.parentTaskId ? this.ledger.getTask(task.parentTaskId) : undefined;
     const baseBranch = parent?.branchName || undefined;
-    const wt = await this.workspace.prepareWorktree(task.repoPath, task.id, baseBranch);
+    const wt = await this.workspace.prepareWorktree(task.repoPath, task.id, baseBranch, {
+      mode: "isolated",
+      detached: task.detachedHead,
+    });
     this.ledger.updateTaskState(task.id, {
       worktreePath: wt.worktreePath,
       branchName: wt.branchName,
+      workspacePort: wt.port ?? null,
+      detachedHead: wt.detachedHead ?? false,
     });
     return this.requireTask(task.id);
   }

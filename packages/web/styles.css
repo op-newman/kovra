@@ -262,6 +262,27 @@ h4.md-h, h5.md-h { font-size: 14px; }
 .tag-warn { background: var(--warn-bg); color: #fcd34d; }
 .tag-err { background: var(--err-bg); color: #fca5a5; }
 
+.ws-pill {
+  font-family: var(--mono); font-size: 10px; font-weight: 600;
+  padding: 1px 6px; border-radius: 5px; white-space: nowrap;
+  border: 1px solid var(--border);
+}
+.ws-ro { background: rgba(148, 163, 184, 0.14); color: #cbd5e1; border-color: rgba(148, 163, 184, 0.28); }
+.ws-inplace { background: rgba(245, 158, 11, 0.14); color: #fde68a; border-color: rgba(245, 158, 11, 0.32); }
+.ws-detached { background: rgba(168, 85, 247, 0.16); color: #d8b4fe; border-color: rgba(168, 85, 247, 0.35); }
+.ws-isolated { background: rgba(56, 189, 248, 0.12); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.28); }
+.ws-port { background: rgba(34, 197, 94, 0.12); color: #86efac; border-color: rgba(34, 197, 94, 0.28); }
+.ws-section-head {
+  font-size: 11.5px; font-weight: 600; color: var(--text-soft);
+  padding: 6px 2px 2px; border-bottom: 1px solid var(--border);
+  margin-top: 4px;
+}
+.ws-config-banner {
+  font-family: var(--mono); font-size: 11px; color: #86efac;
+  background: var(--ok-bg); border: 1px solid rgba(34, 197, 94, 0.28);
+  padding: 6px 9px; border-radius: 7px;
+}
+
 .btn-xs, .btn-outline, .btn-primary, .btn-subtle {
   border-radius: 7px; font-size: 12px; cursor: pointer;
   display: inline-flex; align-items: center; gap: 5px;

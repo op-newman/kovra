@@ -1,0 +1,287 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { createKovraRuntime, KovraDaemonServer } from "../packages/daemon/src/index.ts";
+import { MockDriver } from "../packages/drivers/src/index.ts";
+
+function createTempGitRepo(): string {
+  const dir = mkdtempSync(join(tmpdir(), "kovra-wsv2-test-"));
+  execFileSync("git", ["init"], { cwd: dir, windowsHide: true });
+  execFileSync("git", ["config", "user.email", "kovra-test@example.com"], { cwd: dir, windowsHide: true });
+  execFileSync("git", ["config", "user.name", "Kovra Test"], { cwd: dir, windowsHide: true });
+
+  writeFileSync(join(dir, ".gitignore"), `.kovra/\n.env.local\nvendor_cache/\nbootstrapped.txt\narchive_ran.txt\n`, "utf8");
+  writeFileSync(join(dir, "app.mjs"), `export const version = 1;\n`, "utf8");
+  execFileSync("git", ["add", "."], { cwd: dir, windowsHide: true });
+  execFileSync("git", ["commit", "-m", "initial commit"], { cwd: dir, windowsHide: true });
+  return dir;
+}
+
+test("Workspace v2: 3-tier modes (local-readonly, local-inplace mutex + rollback, detached isolated + Zero-Diff Auto-GC)", async () => {
+  const repoDir = createTempGitRepo();
+  const dataDir = join(repoDir, ".kovra");
+
+  try {
+    let readonlyPerm = "";
+    let inplaceActive = 0;
+    let maxInplaceActive = 0;
+    const seenPorts: string[] = [];
+
+    const worker = new MockDriver({
+      id: "codex",
+      costTier: 2,
+      qualityTier: 3,
+      strengths: ["implement", "research", "review", "fix"],
+      handler: async function* (input) {
+        yield { type: "session_started" };
+        if (input.env?.KOVRA_PORT) {
+          seenPorts.push(input.env.KOVRA_PORT);
+        }
+        if (input.prompt.includes("READONLY_AUDIT")) {
+          readonlyPerm = input.permissionMode;
+          yield { type: "completed", summary: "Readonly audit finished without touching files." };
+          return;
+        }
+        if (input.prompt.includes("INPLACE_EDIT")) {
+          inplaceActive += 1;
+          maxInplaceActive = Math.max(maxInplaceActive, inplaceActive);
+          try {
+            await new Promise((r) => setTimeout(r, 120));
+            const tag = input.prompt.includes("INPLACE_EDIT_2") ? 2 : 1;
+            writeFileSync(join(input.worktreePath, "app.mjs"), `export const version = ${tag + 10};\n`, "utf8");
+            yield { type: "completed", summary: `Inplace edit ${tag} done.` };
+          } finally {
+            inplaceActive -= 1;
+          }
+          return;
+        }
+        if (input.prompt.includes("DETACHED_NOOP")) {
+          // Make zero changes -> should trigger Zero-Diff Auto-GC!
+          yield { type: "completed", summary: "Inspected detached worktree, no edits needed." };
+          return;
+        }
+        yield { type: "completed", summary: "ok" };
+      },
+    });
+
+    const runtime = createKovraRuntime({ repoPath: repoDir, dataDir, drivers: [worker] });
+    const events: string[] = [];
+    runtime.bus.onAll((e) => events.push(e.type));
+
+    try {
+      // 1. local-readonly: zero worktree created, runs on repoDir with permissionMode="read-only"
+      const roTask = await runtime.orchestrator.createTask({
+        repoPath: repoDir,
+        goal: "READONLY_AUDIT inspect repo",
+        workspaceMode: "local-readonly",
+      });
+      assert.equal(roTask.worktreePath, repoDir);
+      assert.equal(roTask.workspaceMode, "local-readonly");
+      assert.equal(existsSync(join(dataDir, "worktrees", roTask.id)), false);
+      const roDone = await runtime.orchestrator.runTask(roTask.id, { role: "research" });
+      assert.equal(roDone.status, "READY_FOR_HUMAN");
+      assert.equal(readonlyPerm, "read-only");
+
+      // 2. local-inplace: serializes concurrent in-place writers via mutex + supports Hidden-Ref rollback!
+      const ip1 = await runtime.orchestrator.createTask({
+        repoPath: repoDir,
+        goal: "INPLACE_EDIT_1 quick fix",
+        workspaceMode: "local-inplace",
+      });
+      const ip2 = await runtime.orchestrator.createTask({
+        repoPath: repoDir,
+        goal: "INPLACE_EDIT_2 quick fix",
+        workspaceMode: "local-inplace",
+      });
+      const [ip1Done, ip2Done] = await Promise.all([
+        runtime.orchestrator.runTask(ip1.id),
+        runtime.orchestrator.runTask(ip2.id),
+      ]);
+      assert.equal(maxInplaceActive, 1, "Concurrent local-inplace write runs must serialize via mutex");
+      assert.equal(ip1Done.status, "READY_FOR_HUMAN");
+      assert.equal(ip2Done.status, "READY_FOR_HUMAN");
+      assert.match(readFileSync(join(repoDir, "app.mjs"), "utf8"), /version = 12/);
+
+      // Rollback main repo back to BEFORE ip1 using Hidden-Ref Checkpoint!
+      await runtime.orchestrator.rollbackToRun(ip1.id, ip1Done.runs[0].id, { mode: "before" });
+      assert.match(readFileSync(join(repoDir, "app.mjs"), "utf8"), /version = 1;/);
+
+      // 3. Detached-HEAD isolated worktree: does NOT pollute `git branch`, allocates KOVRA_PORT, and Zero-Diff Auto-GC cleans it!
+      const branchesBefore = execFileSync("git", ["branch", "--list"], { cwd: repoDir, encoding: "utf8", windowsHide: true });
+      const detTask = await runtime.orchestrator.createTask({
+        repoPath: repoDir,
+        goal: "DETACHED_NOOP inspect code",
+        workspaceMode: "isolated",
+        detachedHead: true,
+      });
+      assert.equal(detTask.detachedHead, true);
+      assert.equal(detTask.branchName, "detached");
+      assert.ok(detTask.workspacePort && detTask.workspacePort >= 4400);
+      assert.equal(existsSync(detTask.worktreePath), true);
+      const branchesDuring = execFileSync("git", ["branch", "--list"], { cwd: repoDir, encoding: "utf8", windowsHide: true });
+      assert.equal(branchesDuring, branchesBefore, "Detached-HEAD worktree must NOT pollute git branch list");
+
+      const detDone = await runtime.orchestrator.runTask(detTask.id);
+      assert.equal(detDone.status, "READY_FOR_HUMAN");
+      assert.equal(detDone.worktreePath, "", "Zero-Diff Auto-GC must clear worktreePath after reclaiming empty worktree");
+      assert.equal(existsSync(detTask.worktreePath), false, "Empty detached worktree must be removed from disk");
+      assert.equal(events.includes("workspace.auto_cleaned"), true);
+      assert.equal(seenPorts.includes(String(detTask.workspacePort)), true);
+    } finally {
+      runtime.close();
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("Workspace v2: .worktreeinclude + .kovra/workspace.json bootstrap (symlinks, setup, archive, $KOVRA_PORT) + Apply-to-Local & Undo + Create Branch + Reuse", async () => {
+  const repoDir = createTempGitRepo();
+  const dataDir = join(repoDir, ".kovra");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(join(repoDir, "vendor_cache"), { recursive: true });
+  writeFileSync(join(repoDir, "vendor_cache", "lib.txt"), "cached-dep-v1\n", "utf8");
+  writeFileSync(join(repoDir, ".env.local"), "SECRET_TOKEN=xyz123\n", "utf8");
+  writeFileSync(join(repoDir, ".worktreeinclude"), "# local secrets\n.env.local\n", "utf8");
+  writeFileSync(
+    join(dataDir, "workspace.json"),
+    JSON.stringify(
+      {
+        basePort: 4550,
+        symlinks: ["vendor_cache"],
+        setup: 'node -e "require(\'fs\').writeFileSync(\'bootstrapped.txt\', process.env.KOVRA_PORT || \'\')"',
+        archive: 'node -e "require(\'fs\').writeFileSync(require(\'path\').join(process.env.KOVRA_ROOT_PATH, \'archive_ran.txt\'), process.env.KOVRA_PORT || \'ok\')"',
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  try {
+    const worker = new MockDriver({
+      id: "codex",
+      costTier: 2,
+      qualityTier: 3,
+      strengths: ["implement"],
+      handler: async function* (input) {
+        yield { type: "session_started" };
+        writeFileSync(join(input.worktreePath, "app.mjs"), `export const version = 99;\n`, "utf8");
+        writeFileSync(join(input.worktreePath, "new_feature.mjs"), `export const feature = "ws-v2";\n`, "utf8");
+        yield { type: "completed", summary: "Updated app.mjs and added new_feature.mjs" };
+      },
+    });
+
+    const runtime = createKovraRuntime({ repoPath: repoDir, dataDir, drivers: [worker] });
+    const server = new KovraDaemonServer(runtime, { port: 0 });
+    const { url } = await server.start();
+
+    try {
+      // 1. Create detached isolated worktree -> verify .worktreeinclude, symlink/junction, setup script, and $KOVRA_PORT
+      const createRes = await fetch(`${url}/tasks`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          goal: "Build feature in bootstrapped detached worktree",
+          workspaceMode: "isolated",
+          detachedHead: true,
+        }),
+      });
+      assert.equal(createRes.status, 201);
+      const { task } = (await createRes.json()) as {
+        task: { id: string; worktreePath: string; branchName: string; workspacePort: number; detachedHead: boolean };
+      };
+
+      assert.equal(task.detachedHead, true);
+      assert.equal(task.workspacePort, 4550);
+      assert.equal(readFileSync(join(task.worktreePath, ".env.local"), "utf8"), "SECRET_TOKEN=xyz123\n");
+      assert.equal(readFileSync(join(task.worktreePath, "vendor_cache", "lib.txt"), "utf8"), "cached-dep-v1\n");
+      assert.equal(readFileSync(join(task.worktreePath, "bootstrapped.txt"), "utf8"), "4550");
+
+      // Second isolated worktree must get a distinct port (4552)
+      const task2 = await runtime.orchestrator.createTask({
+        repoPath: repoDir,
+        goal: "Second parallel workspace for port check",
+        workspaceMode: "isolated",
+        detachedHead: true,
+      });
+      assert.equal(task2.workspacePort, 4552);
+
+      // Run task 1 so it edits app.mjs and creates new_feature.mjs
+      await runtime.orchestrator.runTask(task.id);
+
+      // 2. Codex-style "Apply to Local" over HTTP -> previews edits onto main repo + captures safety checkpoint!
+      const applyRes = await fetch(`${url}/tasks/${task.id}/apply-local`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(applyRes.status, 200);
+      const applyBody = (await applyRes.json()) as {
+        ok: boolean;
+        result: { appliedFiles: string[]; backupCheckpointRef: string };
+      };
+      assert.equal(applyBody.ok, true);
+      assert.equal(applyBody.result.appliedFiles.includes("app.mjs"), true);
+      assert.equal(applyBody.result.appliedFiles.includes("new_feature.mjs"), true);
+      assert.ok(applyBody.result.backupCheckpointRef);
+      assert.match(readFileSync(join(repoDir, "app.mjs"), "utf8"), /version = 99/);
+      assert.equal(existsSync(join(repoDir, "new_feature.mjs")), true);
+
+      // 3. 1-Click Revert Local Apply -> main repo restored cleanly!
+      const revertRes = await fetch(`${url}/workspaces/revert-local`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ checkpointRef: applyBody.result.backupCheckpointRef }),
+      });
+      assert.equal(revertRes.status, 200);
+      assert.match(readFileSync(join(repoDir, "app.mjs"), "utf8"), /version = 1;/);
+      assert.equal(existsSync(join(repoDir, "new_feature.mjs")), false);
+
+      // 4. Codex-style "Create branch here" from Detached HEAD
+      const branchRes = await fetch(`${url}/tasks/${task.id}/create-branch`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ branchName: "kovra/feat-ws-v2" }),
+      });
+      assert.equal(branchRes.status, 200);
+      const branchBody = (await branchRes.json()) as { ok: boolean; task: { branchName: string; detachedHead: boolean } };
+      assert.equal(branchBody.task.branchName, "kovra/feat-ws-v2");
+      assert.equal(branchBody.task.detachedHead, false);
+
+      // 5. Feature Workspace Reuse (follow-up task shares existing worktree without creating a new one)
+      const followUp = await runtime.orchestrator.createTask({
+        repoPath: repoDir,
+        goal: "Follow-up task reusing Feature workspace",
+        reuseWorkspaceFromTaskId: task.id,
+      });
+      assert.equal(followUp.worktreePath, task.worktreePath);
+      assert.equal(followUp.branchName, "kovra/feat-ws-v2");
+      assert.equal(followUp.workspacePort, 4550);
+
+      // 6. GET /workspaces returns grouped workbench data + projectConfig
+      const wsRes = await fetch(`${url}/workspaces`);
+      assert.equal(wsRes.status, 200);
+      const wsBody = (await wsRes.json()) as {
+        projectConfig: { hasConfigFile: boolean; hasWorktreeInclude: boolean };
+        isolated: Array<{ worktreePath: string; tasks: unknown[] }>;
+      };
+      assert.equal(wsBody.projectConfig.hasConfigFile, true);
+      assert.equal(wsBody.projectConfig.hasWorktreeInclude, true);
+      const sharedWs = wsBody.isolated.find((w) => w.worktreePath === task.worktreePath);
+      assert.ok(sharedWs && sharedWs.tasks.length === 2, "Reused workspace must group both tasks together");
+
+      // 7. Archive hook fires on worktree cleanup
+      await runtime.workspace.removeWorktree(repoDir, task2.worktreePath, task2.branchName);
+      assert.equal(readFileSync(join(repoDir, "archive_ran.txt"), "utf8"), "4552");
+    } finally {
+      await server.stop();
+      runtime.close();
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});

@@ -63,6 +63,22 @@ const BRAIN_TOOLS: OpenAiToolDefinition[] = [
             enum: ["architect", "implement", "fix", "research", "review"],
             description: "Worker role. Defaults to 'implement'.",
           },
+          workspaceMode: {
+            type: "string",
+            enum: ["local-readonly", "local-inplace", "isolated"],
+            description:
+              "Workspace isolation mode: 'local-readonly' (zero worktree overhead, default for research/review), 'local-inplace' (direct edit on main repo with hidden checkpoint safety net), or 'isolated' (Git worktree sandbox, default for coding).",
+          },
+          detached: {
+            type: "boolean",
+            description:
+              "When workspaceMode is 'isolated', create the worktree on Detached HEAD so git branch list stays clean until promoted.",
+          },
+          reuseTaskId: {
+            type: "string",
+            description:
+              "Optional existing task ID whose isolated Feature worktree should be reused instead of creating a brand-new worktree.",
+          },
           verifyCommand: {
             type: "string",
             description: "Optional shell command to objectively verify the worktree (e.g. 'npm test').",
@@ -304,6 +320,37 @@ const BRAIN_TOOLS: OpenAiToolDefinition[] = [
           reason: { type: "string", description: "Why the later attempt is being rolled back." },
         },
         required: ["taskId", "targetRunId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "apply_to_local",
+      description:
+        "Preview an isolated worktree's changes onto the user's local main repository working tree (Codex-style Apply to Local) with an automatic hidden safety checkpoint for 1-click undo.",
+      parameters: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+        },
+        required: ["taskId"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
+      name: "create_branch_from_workspace",
+      description:
+        "Promote a detached-HEAD isolated worktree to a named Git branch (Codex-style 'Create branch here').",
+      parameters: {
+        type: "object",
+        properties: {
+          taskId: { type: "string" },
+          branchName: { type: "string", description: "Optional branch name (defaults to kovra/<taskId>)." },
+        },
+        required: ["taskId"],
       },
     },
   },
@@ -631,9 +678,23 @@ export class KovraSuperBrain {
         const goal = String(args.goal ?? "").trim();
         const role = (typeof args.role === "string" ? args.role : "implement") as AgentRole;
         const driverId = typeof args.driverId === "string" && args.driverId ? args.driverId : undefined;
+        const explicitMode =
+          args.workspaceMode === "local-readonly" ||
+          args.workspaceMode === "local-inplace" ||
+          args.workspaceMode === "isolated"
+            ? args.workspaceMode
+            : undefined;
+        const workspaceMode =
+          explicitMode ?? (role === "research" || role === "review" ? "local-readonly" : "isolated");
         const task = await this.orchestrator.createTask({
           repoPath: this.repoPath,
           goal,
+          workspaceMode,
+          detachedHead: args.detached === true,
+          reuseWorkspaceFromTaskId:
+            typeof args.reuseTaskId === "string" && args.reuseTaskId.trim()
+              ? args.reuseTaskId.trim()
+              : undefined,
           verifyCommand: typeof args.verifyCommand === "string" ? args.verifyCommand : undefined,
           acceptanceCriteria: Array.isArray(args.acceptanceCriteria)
             ? args.acceptanceCriteria.map(String)
@@ -650,6 +711,9 @@ export class KovraSuperBrain {
             taskId: task.id,
             branchName: task.branchName,
             worktreePath: task.worktreePath,
+            workspaceMode: task.workspaceMode,
+            workspacePort: task.workspacePort,
+            detachedHead: task.detachedHead,
             dispatchedAsync: true,
             driverId: driverId ?? "auto",
             role,
@@ -934,6 +998,19 @@ export class KovraSuperBrain {
         };
       }
 
+      if (name === "apply_to_local") {
+        const taskId = String(args.taskId ?? "");
+        const applied = await this.orchestrator.applyTaskToLocal(taskId);
+        return { tool: name, args, ok: applied.result.ok, result: applied.result };
+      }
+
+      if (name === "create_branch_from_workspace") {
+        const taskId = String(args.taskId ?? "");
+        const branchName = typeof args.branchName === "string" ? args.branchName : undefined;
+        const promoted = await this.orchestrator.promoteTaskBranch(taskId, branchName);
+        return { tool: name, args, ok: promoted.result.ok, result: promoted.result };
+      }
+
       if (name === "clear_driver_cooldown") {
         const driverId = String(args.driverId ?? "");
         this.orchestrator.ledger.clearDriverCooldown(driverId);
@@ -1207,7 +1284,7 @@ export class KovraSuperBrain {
         : tasks
             .map(
               (t) =>
-                `- ${t.id} [${t.status}] branch=${t.branchName} runs=${t.runs.length} handoffs=${t.handoffHistory.length} openEsc=${t.escalations.filter((e) => e.status === "OPEN").length}: ${t.goal}`,
+                `- ${t.id} [${t.status}] mode=${t.workspaceMode ?? "isolated"} branch=${t.branchName}${t.workspacePort ? ` port=${t.workspacePort}` : ""} runs=${t.runs.length} handoffs=${t.handoffHistory.length} openEsc=${t.escalations.filter((e) => e.status === "OPEN").length}: ${t.goal}`,
             )
             .join("\n");
 
@@ -1226,7 +1303,7 @@ export class KovraSuperBrain {
     return `You are **Kovra Super Brain**, an always-on, event-driven Super-Agent orchestrator overseeing a fleet of heterogeneous coding agents (Codex CLI, Claude Code, DeepSeek Harness / dsh).
 
 ## Core Operating Principles
-1. **You orchestrate; Workers execute.** Never try to manually write big code blocks in chat when a repository edit is requested—dispatch isolated background Workers (\`create_and_dispatch_task\` / \`dispatch_worker\`) for focused tasks, or \`create_task_dag\` when a complex multi-module feature benefits from parallel subtasks with dependency unlocking and automatic branch integration.
+1. **You orchestrate; Workers execute.** Pick the right workspace tier via \`workspaceMode\`: use \`local-readonly\` (default for \`research\`/\`review\`, zero worktree overhead) for read-only analysis; \`local-inplace\` when the user explicitly wants quick direct edits on their main directory (protected by Hidden-Ref Checkpoints + write lock); and \`isolated\` (or \`create_task_dag\`) for feature/parallel coding. Reuse an existing Feature workspace via \`dispatch_worker\` or \`reuseTaskId\` when continuing the same feature instead of proliferating redundant worktrees.
 2. **Write crisp Spawn-Prompt Contracts (Anthropic + Codex Multi-Agent V2 best practice).** For every worker or DAG node, keep \`goal\` tight and structured (3–6 concise sentences): (a) **Objective** (what to deliver), (b) **Exclusive Scope & Out-of-Scope** (exact files/modules owned so parallel nodes never collide), and (c) **Output Format & Budget** (concise deliverables; for \`research\` tasks set pragmatic depth/length budgets rather than exhaustive 50-page reports unless explicitly requested). Do NOT copy-paste generic repository boilerplate, worktree safety disclaimers, or credential warnings into every node—Kovra's runtime and Repo Memory inject those automatically.
 3. **Stay fast & non-blocking.** Batch independent read-only inspections (\`inspect_task\`, \`get_run_output\`) in one turn (they execute concurrently). For deeper \`consult_peer\` reviews, prefer \`async: true\` so user chat never stalls for minutes.
 4. **Exploit heterogeneous strengths & automatic failover.** Watchdog automatically handles 429/quota exhaustion and loops via handoff, and rescued DAG child tasks automatically re-integrate into their parent DAG.

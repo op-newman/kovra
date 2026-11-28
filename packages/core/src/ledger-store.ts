@@ -24,6 +24,9 @@ interface TaskRow {
   repo_path: string;
   worktree_path: string;
   branch_name: string;
+  workspace_mode: string | null;
+  workspace_port: number | null;
+  detached_head: number | null;
   goal: string;
   acceptance_criteria_json: string;
   verify_command: string | null;
@@ -186,6 +189,9 @@ export class LedgerStore {
         repo_path TEXT NOT NULL,
         worktree_path TEXT NOT NULL,
         branch_name TEXT NOT NULL,
+        workspace_mode TEXT,
+        workspace_port INTEGER,
+        detached_head INTEGER,
         goal TEXT NOT NULL,
         acceptance_criteria_json TEXT NOT NULL,
         verify_command TEXT,
@@ -338,6 +344,9 @@ export class LedgerStore {
     `);
 
     // Safe forward-compatible migrations for existing .kovra/kovra.db files
+    this.ensureColumn("tasks", "workspace_mode", "TEXT");
+    this.ensureColumn("tasks", "workspace_port", "INTEGER");
+    this.ensureColumn("tasks", "detached_head", "INTEGER");
     this.ensureColumn("tasks", "parent_task_id", "TEXT");
     this.ensureColumn("tasks", "dag_key", "TEXT");
     this.ensureColumn("tasks", "depends_on_json", "TEXT NOT NULL DEFAULT '[]'");
@@ -374,18 +383,22 @@ export class LedgerStore {
   ): TaskLedger {
     const stmt = this.db.prepare(`
       INSERT INTO tasks (
-        id, repo_path, worktree_path, branch_name, goal, acceptance_criteria_json,
+        id, repo_path, worktree_path, branch_name, workspace_mode, workspace_port, detached_head,
+        goal, acceptance_criteria_json,
         verify_command, status, active_run_id, active_driver_id,
         parent_task_id, dag_key, depends_on_json, preferred_driver_id, preferred_role,
         max_parallel, integrated_at, integration_commit,
         routing_policy_json, budget_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       task.id,
       task.repoPath,
       task.worktreePath,
       task.branchName,
+      task.workspaceMode ?? null,
+      task.workspacePort ?? null,
+      task.detachedHead === undefined ? null : task.detachedHead ? 1 : 0,
       task.goal,
       JSON.stringify(task.acceptanceCriteria),
       task.verifyCommand ?? null,
@@ -447,6 +460,9 @@ export class LedgerStore {
       activeDriverId?: string | null;
       worktreePath?: string;
       branchName?: string;
+      workspaceMode?: TaskLedger["workspaceMode"];
+      workspacePort?: number | null;
+      detachedHead?: boolean | null;
       integratedAt?: number | null;
       integrationCommit?: string | null;
       budget?: TaskBudget;
@@ -464,6 +480,22 @@ export class LedgerStore {
       patch.activeDriverId === undefined ? current.activeDriverId ?? null : patch.activeDriverId;
     const nextWorktree = patch.worktreePath ?? current.worktreePath;
     const nextBranch = patch.branchName ?? current.branchName;
+    const nextWorkspaceMode =
+      patch.workspaceMode === undefined ? current.workspaceMode ?? null : patch.workspaceMode;
+    const nextWorkspacePort =
+      patch.workspacePort === undefined ? current.workspacePort ?? null : patch.workspacePort;
+    const nextDetachedHead =
+      patch.detachedHead === undefined
+        ? current.detachedHead === undefined
+          ? null
+          : current.detachedHead
+            ? 1
+            : 0
+        : patch.detachedHead === null
+          ? null
+          : patch.detachedHead
+            ? 1
+            : 0;
     const nextIntegratedAt =
       patch.integratedAt === undefined ? current.integratedAt ?? null : patch.integratedAt;
     const nextIntegrationCommit =
@@ -478,6 +510,7 @@ export class LedgerStore {
         UPDATE tasks
         SET status = ?, active_run_id = ?, active_driver_id = ?,
             worktree_path = ?, branch_name = ?,
+            workspace_mode = ?, workspace_port = ?, detached_head = ?,
             integrated_at = ?, integration_commit = ?,
             budget_json = ?, routing_policy_json = ?, updated_at = ?
         WHERE id = ?
@@ -488,6 +521,9 @@ export class LedgerStore {
         nextActiveDriver,
         nextWorktree,
         nextBranch,
+        nextWorkspaceMode,
+        nextWorkspacePort,
+        nextDetachedHead,
         nextIntegratedAt,
         nextIntegrationCommit,
         JSON.stringify(nextBudget),
@@ -1103,6 +1139,9 @@ export class LedgerStore {
       repoPath: row.repo_path,
       worktreePath: row.worktree_path,
       branchName: row.branch_name,
+      workspaceMode: (row.workspace_mode ?? undefined) as TaskLedger["workspaceMode"],
+      workspacePort: row.workspace_port ?? undefined,
+      detachedHead: row.detached_head === null || row.detached_head === undefined ? undefined : row.detached_head === 1,
       goal: row.goal,
       acceptanceCriteria: JSON.parse(row.acceptance_criteria_json) as string[],
       verifyCommand: row.verify_command ?? undefined,

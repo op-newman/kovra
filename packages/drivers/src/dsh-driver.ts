@@ -106,7 +106,10 @@ export class DshDriver implements AgentDriver {
     }
 
     const args = ["--profile", this.profileName, ...this.extraArgs, input.prompt];
-    const child = spawnCrossPlatform(binaryPath, args, { cwd: input.worktreePath });
+    const child = spawnCrossPlatform(binaryPath, args, {
+      cwd: input.worktreePath,
+      env: input.env ? { ...process.env, ...input.env } : undefined,
+    });
     const queue = new AsyncEventQueue<NormalizedAgentEvent>();
 
     const kill = (): void => {

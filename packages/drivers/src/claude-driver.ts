@@ -106,7 +106,10 @@ export class ClaudeCodeDriver implements AgentDriver {
 
     args.push(...this.extraArgs);
 
-    const child = spawnCrossPlatform(binaryPath, args, { cwd: input.worktreePath });
+    const child = spawnCrossPlatform(binaryPath, args, {
+      cwd: input.worktreePath,
+      env: input.env ? { ...process.env, ...input.env } : undefined,
+    });
     const queue = new AsyncEventQueue<NormalizedAgentEvent>();
 
     const kill = (): void => {
