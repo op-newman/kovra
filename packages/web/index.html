@@ -7,162 +7,246 @@
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
-  <!-- Minimalist Codex-Desktop-style Top Bar -->
-  <header class="topbar">
-    <div class="topbar-left">
-      <div class="brand-mark" aria-hidden="true"></div>
-      <span class="brand-name">Kovra</span>
-      <span class="repo-pill" id="repoLabel" title="">...</span>
-    </div>
+  <!-- T3-Code-Inspired 3-Column App Shell: Collapsible Inbox Sidebar | Fluid Stage | Toggleable Live Diff Panel -->
+  <div class="app-shell" id="appShell">
 
-    <div class="topbar-right">
-      <button class="nav-pill nav-pill-running hidden" id="btnActiveStatus" title="查看正在运行的任务">
-        <span class="pulse-dot"></span>
-        <span id="activeStatusText">1 运行中</span>
-      </button>
+    <!-- === 1. LEFT SIDEBAR (Inbox-style Threads & Workspaces) === -->
+    <aside class="sidebar" id="sidebar">
+      <div class="sidebar-top">
+        <div class="brand-row">
+          <div class="brand-left" title="Kovra 多 Agent 编排工作台">
+            <span class="brand-mark" aria-hidden="true"></span>
+            <span class="brand-name">Kovra</span>
+            <span class="repo-chip" id="repoLabel">...</span>
+          </div>
+          <div class="brand-actions">
+            <button type="button" class="icon-btn" id="btnNewThread" title="新建工作区线程 (N)">＋</button>
+            <button type="button" class="icon-btn" id="btnCollapseSidebar" title="收起侧边栏 (Ctrl+B)">◧</button>
+          </div>
+        </div>
 
-      <button class="nav-pill" id="btnToggleTasks" title="打开/收起工作区与检查器抽屉">
-        <span>工作区</span>
-        <span class="badge hidden" id="tasksBadge">0</span>
-      </button>
+        <div class="sidebar-search-wrap">
+          <input
+            type="text"
+            id="sidebarSearch"
+            class="sidebar-search"
+            placeholder="搜索工作区或分支…  Ctrl+K"
+            autocomplete="off"
+          />
+        </div>
 
-      <button class="nav-pill" id="btnOpenSettings" title="大脑模型、引擎池与事件通知设置">
-        <span class="dot-status" id="brainStatusDot"></span>
-        <span id="brainModelPill">设置</span>
-      </button>
-    </div>
-  </header>
-
-  <!-- Main Workspace: Centered Conversation + Optional Slide-Over Inspector Drawer (Hidden by Default) -->
-  <div class="shell" id="appShell">
-    <main class="thread-pane">
-      <div class="thread-scroll" id="chatScroll">
-        <div class="thread-inner" id="chatFeed"></div>
+        <div class="sidebar-filters" id="sidebarFilters">
+          <button type="button" class="filter-pill active" data-filter="all">全部</button>
+          <button type="button" class="filter-pill" data-filter="active">运行中</button>
+          <button type="button" class="filter-pill" data-filter="ready">待验收</button>
+        </div>
       </div>
 
-      <!-- Sticky bottom dock: ONLY shows Attention Cards (open escalations / active running strip) + Clean Composer -->
+      <!-- Pinned Super Brain Entry -->
+      <div class="sidebar-pinned">
+        <button type="button" class="thread-item thread-brain active" id="navSuperBrain">
+          <span class="thread-icon">✦</span>
+          <div class="thread-item-body">
+            <div class="thread-item-head">
+              <span class="thread-title">Super Brain 总控</span>
+              <span class="status-dot dot-ok" id="brainNavDot"></span>
+            </div>
+            <div class="thread-sub" id="brainNavSub">多任务规划 · 并行 DAG · 自动接力</div>
+          </div>
+        </button>
+      </div>
+
+      <!-- Inbox Thread / Workspace List -->
+      <div class="sidebar-scroll" id="sidebarList"></div>
+
+      <!-- Sidebar Footer: Fleet Status + Stop All + Settings -->
+      <div class="sidebar-footer">
+        <button type="button" class="footer-pill" id="btnOpenFleet" title="查看异构引擎池与底层事件流">
+          <span class="status-dot" id="fleetStatusDot"></span>
+          <span id="fleetSummaryText">引擎就绪</span>
+        </button>
+        <div class="footer-actions">
+          <button type="button" class="icon-btn btn-danger-icon hidden" id="btnStopAll" title="急停所有运行中任务">■</button>
+          <button type="button" class="icon-btn" id="btnOpenSettings" title="大脑模型、定时触发与通知设置">⚙</button>
+        </div>
+      </div>
+    </aside>
+
+    <!-- === 2. CENTER MAIN STAGE === -->
+    <main class="stage">
+      <!-- Slim 44px Contextual Stage Header -->
+      <header class="stage-header" id="stageHeader">
+        <div class="stage-header-left">
+          <button type="button" class="icon-btn hidden" id="btnExpandSidebar" title="展开侧边栏 (Ctrl+B)">☰</button>
+          <div class="stage-title-group" id="stageTitleGroup">
+            <span class="stage-title" id="stageTitle">Super Brain</span>
+            <div class="stage-badges" id="stageBadges"></div>
+          </div>
+        </div>
+        <div class="stage-header-right" id="stageActions"></div>
+      </header>
+
+      <!-- Attention Strip (Local Apply Undo Banner / Active Escalations / Live Running Summary) -->
+      <div class="stage-banner-slot hidden" id="attentionStrip"></div>
+
+      <!-- Scrollable Content Canvas -->
+      <div class="stage-scroll" id="stageScroll">
+        <!-- View A: Super Brain Global Conversation -->
+        <div class="stage-inner" id="viewBrain"></div>
+
+        <!-- View B: Selected Workspace / Agent Thread Full-Width Session -->
+        <div class="stage-inner hidden" id="viewThread">
+          <div class="thread-dag-slot" id="threadDagSlot"></div>
+          <div class="run-bar" id="runSwitcher"></div>
+          <div class="session-stream" id="sessionStream"></div>
+        </div>
+
+        <!-- View C: T3-Style Clean New Workspace Screen -->
+        <div class="stage-inner hidden" id="viewNew">
+          <div class="new-thread-hero">
+            <div class="hero-mark">✦</div>
+            <h1>开启一个新工作区</h1>
+            <p>先在下方选择隔离模式与执行引擎，输入目标即可直接启动。需要多模块并行拆解时，切回左侧 <strong>Super Brain</strong> 即可自动生成 DAG。</p>
+            <div class="mode-cards" id="newModeCards">
+              <button type="button" class="mode-card" data-new-mode="local-readonly">
+                <div class="mode-card-title">👁 Local 只读</div>
+                <div class="mode-card-desc">零 Worktree 开销，直接读取主目录，适合调研、审计与代码解读。</div>
+              </button>
+              <button type="button" class="mode-card" data-new-mode="local-inplace">
+                <div class="mode-card-title">⚡ Local 就地</div>
+                <div class="mode-card-desc">直接改主目录（写互斥锁 + 隐形快照保底回滚），改完立即可见。</div>
+              </button>
+              <button type="button" class="mode-card active" data-new-mode="isolated-detached">
+                <div class="mode-card-title">🌿 Detached 隔离</div>
+                <div class="mode-card-desc">独立 Worktree + 动态端口，不污染分支表，零改动自动回收。</div>
+              </button>
+              <button type="button" class="mode-card" data-new-mode="isolated">
+                <div class="mode-card-title">⎇ 独立分支 Worktree</div>
+                <div class="mode-card-desc">创建 <code>kovra/*</code> 持久特性分支，适合中大型功能迭代与 PR 合并。</div>
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- T3-Style Contextual Bottom Composer -->
       <div class="composer-dock">
         <div class="composer-inner">
-          <div id="attentionStrip" class="attention-strip hidden"></div>
-
           <div class="thinking-pill hidden" id="thinkingBar">
             <span class="spinner"></span>
-            <span>Kovra 超级大脑思考中...</span>
+            <span id="thinkingText">Kovra 超级大脑思考中...</span>
           </div>
 
-          <form class="composer-box" id="chatForm">
+          <form class="composer-box" id="composerForm">
             <textarea
-              id="chatInput"
+              id="composerInput"
               rows="1"
-              placeholder="告诉 Kovra 你想做什么…（Enter 发送，Shift+Enter 换行）"
+              placeholder="告诉 Super Brain 你想推进什么…（Enter 发送，Shift+Enter 换行）"
             ></textarea>
-            <div class="composer-footer">
-              <div class="composer-hints" id="starterChips">
-                <button type="button" class="ghost-chip" data-prompt="汇报当前仓库里有哪些待验收任务、可用引擎和状态。">当前状态</button>
-                <button type="button" class="ghost-chip" data-prompt="帮我梳理当前项目的架构和最值得优先改进的一件事（先只读调研）。">项目诊断</button>
-                <button type="button" class="ghost-chip" id="btnResetThread" title="开启新对话（保留历史任务账本）">新对话</button>
+            <div class="composer-toolbar">
+              <div class="composer-controls" id="composerControls"></div>
+              <div class="composer-right">
+                <button type="button" class="ghost-btn hidden" id="btnResetBrain" title="清空大脑聊天窗（保留全部工作区账本）">新对话</button>
+                <button type="submit" class="send-btn" id="btnSend">发送</button>
               </div>
-              <button type="submit" class="send-btn" id="btnSend">发送</button>
             </div>
           </form>
         </div>
       </div>
     </main>
 
-    <!-- Slide-Over Right Drawer: CLOSED BY DEFAULT. Opens only when you inspect an Agent, task, trace, diff, or system fleet. -->
-    <aside class="inspector hidden" id="inspectorDrawer">
-      <div class="inspector-header">
-        <div class="inspector-tabs" role="tablist">
-          <button class="tab-btn active" data-tab="agent">Agent 详情</button>
-          <button class="tab-btn" data-tab="tasks">工作区</button>
-          <button class="tab-btn" data-tab="system">引擎池</button>
+    <!-- === 3. RIGHT LIVE DIFF & REVIEW PANEL (Toggleable, Ctrl+D) === -->
+    <aside class="diff-panel hidden" id="diffPanel">
+      <div class="diff-panel-header">
+        <div class="diff-panel-title-group">
+          <span class="diff-panel-title">代码变更</span>
+          <span class="count-pill" id="diffFileCount">0</span>
         </div>
-        <button class="icon-btn" id="btnCloseDrawer" title="收起侧边栏">✕</button>
-      </div>
-
-      <!-- Tab 1: Codex-Desktop-Style Unified Agent Session View -->
-      <div class="inspector-panel" id="panel-agent">
-        <div id="agentEmptyState" class="empty-hint">点击对话或任务列表中的任意任务，即可像 Codex 桌面版一样完整回看或实时围观该 Agent 的运行会话与 Diff。</div>
-        <div id="agentDetailRoot" class="agent-detail-root hidden">
-          <div class="agent-summary-card" id="agentSummaryCard"></div>
-          <div class="run-switcher" id="runSwitcher"></div>
-          <div class="subtab-bar">
-            <button class="subtab-btn active" data-agent-subtab="session">运行会话</button>
-            <button class="subtab-btn" data-agent-subtab="diff">代码 Diff</button>
-          </div>
-
-          <div class="agent-subpanel" id="subpanel-session">
-            <div class="session-stream" id="sessionStream"></div>
-          </div>
-
-          <div class="agent-subpanel hidden" id="subpanel-diff"></div>
+        <div class="diff-panel-head-actions">
+          <button type="button" class="icon-btn" id="btnRefreshDiff" title="刷新 Diff">↻</button>
+          <button type="button" class="icon-btn" id="btnCloseDiff" title="收起 Diff 面板 (Ctrl+D)">✕</button>
         </div>
       </div>
 
-      <!-- Tab 2: Compact Task List -->
-      <div class="inspector-panel hidden" id="panel-tasks">
-        <div class="panel-toolbar">
-          <span class="muted" id="drawerTaskCount">0 个任务</span>
-          <button class="btn-subtle btn-danger-text hidden" id="btnStopAll">全部急停</button>
-        </div>
-        <div class="drawer-list" id="drawerTaskList"></div>
+      <div class="diff-checkpoint-bar hidden" id="diffCheckpointBar"></div>
+      <div class="diff-file-list" id="diffFileList"></div>
+      <div class="diff-body" id="diffBody">
+        <div class="empty-hint">选择一个工作区即可实时预览代码变更与单棒快照 Diff。</div>
       </div>
-
-      <!-- Tab 3: System Fleet & Raw SSE Log -->
-      <div class="inspector-panel hidden" id="panel-system">
-        <div class="sys-section">
-          <div class="sys-label">异构执行引擎池（含历史运行统计）</div>
-          <div id="driverList" class="driver-list"></div>
-        </div>
-        <div class="sys-section" style="flex:1;min-height:0;display:flex;flex-direction:column">
-          <div class="panel-toolbar" style="padding:0 0 6px">
-            <span class="sys-label" style="margin:0">底层事件流 (<span id="sseStatusText">连接中</span>)</span>
-            <button class="btn-subtle" id="btnClearEvents">清屏</button>
-          </div>
-          <pre class="raw-log" id="eventLog"></pre>
-        </div>
-      </div>
+      <div class="diff-panel-footer hidden" id="diffFooterActions"></div>
     </aside>
   </div>
 
-  <!-- Unified Settings Modal (Brain API + Triggers & Notifications) -->
+  <!-- Toast Stack (Replaces all jarring native alert() popups) -->
+  <div class="toast-stack" id="toastStack"></div>
+
+  <!-- Inline Action Popover / Modal for Optional Inputs (e.g. Custom Branch Name / Merge Commit) -->
+  <div class="modal-backdrop hidden" id="actionModal">
+    <div class="modal modal-sm">
+      <div class="modal-header">
+        <strong id="actionModalTitle">确认操作</strong>
+        <button type="button" class="icon-btn" id="btnCloseActionModal">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="muted" id="actionModalDesc"></div>
+        <input id="actionModalInput" class="field-input hidden" type="text" />
+        <div class="modal-actions">
+          <button type="button" class="btn-outline" id="btnCancelActionModal">取消</button>
+          <button type="button" class="btn-primary" id="btnConfirmActionModal">确认</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Unified Settings & Engine Fleet Modal -->
   <div class="modal-backdrop hidden" id="settingsModal">
     <div class="modal">
       <div class="modal-header">
         <div class="modal-tabs">
-          <button class="tab-btn active" data-settings-tab="brain">超级大脑模型</button>
-          <button class="tab-btn" data-settings-tab="autonomy">事件与通知</button>
+          <button type="button" class="tab-btn active" data-settings-tab="fleet">引擎池 & 事件流</button>
+          <button type="button" class="tab-btn" data-settings-tab="brain">超级大脑模型</button>
+          <button type="button" class="tab-btn" data-settings-tab="autonomy">定时巡检与通知</button>
         </div>
-        <button class="icon-btn" id="btnCloseSettings">✕</button>
+        <button type="button" class="icon-btn" id="btnCloseSettings">✕</button>
       </div>
 
-      <div class="modal-body" id="settings-brain">
+      <div class="modal-body" id="settings-fleet">
+        <div class="sys-label">异构执行引擎池（含历史运行统计与冷却状态）</div>
+        <div id="driverList" class="driver-list"></div>
+        <div class="panel-toolbar" style="margin-top:6px">
+          <span class="sys-label" style="margin:0">实时底层事件流（SSE: <span id="sseStatusText">连接中</span>）</span>
+          <button type="button" class="btn-subtle" id="btnClearEvents">清屏</button>
+        </div>
+        <pre class="raw-log" id="eventLog"></pre>
+      </div>
+
+      <div class="modal-body hidden" id="settings-brain">
         <label class="field">
           <span>OpenAI 兼容 API Base URL</span>
-          <input id="cfgBaseUrl" type="text" placeholder="https://api.openai.com/v1" />
+          <input id="cfgBaseUrl" class="field-input" type="text" placeholder="https://api.openai.com/v1" />
         </label>
         <label class="field">
           <span>API Key（留空保留已保存密钥）</span>
-          <input id="cfgApiKey" type="password" placeholder="sk-..." />
+          <input id="cfgApiKey" class="field-input" type="password" placeholder="sk-..." />
         </label>
         <div class="field-row">
           <label class="field" style="flex:1">
             <span>模型 ID</span>
-            <input id="cfgModel" type="text" placeholder="gpt-6.1-sol" list="modelSuggestions" />
+            <input id="cfgModel" class="field-input" type="text" placeholder="gpt-6.1-sol" list="modelSuggestions" />
             <datalist id="modelSuggestions"></datalist>
           </label>
           <button class="btn-outline" id="btnFetchModels" type="button" style="align-self:flex-end">拉取模型</button>
         </div>
         <div class="muted" id="cfgHint"></div>
         <div class="modal-actions">
-          <button class="btn-primary" id="btnSaveBrain">保存大脑配置</button>
+          <button class="btn-primary" id="btnSaveBrain" type="button">保存大脑配置</button>
         </div>
       </div>
 
       <div class="modal-body hidden" id="settings-autonomy">
         <div class="sys-label">后台巡检触发器（L0 命令监控失败才唤醒大脑）</div>
         <div id="triggerList" class="trigger-list"></div>
-        <div class="field-row" style="margin-top:6px">
+        <div class="field-row" style="margin-top:4px">
           <input id="trgName" class="mini-input" placeholder="名称（如：单测巡检）" style="flex:1" />
           <select id="trgKind" class="mini-select">
             <option value="command_watch">L0 命令监控</option>
@@ -176,32 +260,32 @@
         </div>
 
         <hr class="md-hr" />
-        <div class="panel-toolbar" style="padding:0">
+        <div class="panel-toolbar">
           <span class="sys-label" style="margin:0">主动推送通道（飞书 / Telegram / Webhook）</span>
           <label class="mini-check"><input type="checkbox" id="notifEnabled" /> 启用推送</label>
         </div>
         <label class="field">
           <span>飞书群机器人 Webhook URL</span>
-          <input id="notifFeishu" type="text" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
+          <input id="notifFeishu" class="field-input" type="text" placeholder="https://open.feishu.cn/open-apis/bot/v2/hook/..." />
         </label>
         <div class="field-row">
           <label class="field" style="flex:1">
             <span>Telegram Bot Token</span>
-            <input id="notifTgToken" type="password" placeholder="留空保留原值" />
+            <input id="notifTgToken" class="field-input" type="password" placeholder="留空保留原值" />
           </label>
           <label class="field" style="flex:1">
             <span>Telegram Chat ID</span>
-            <input id="notifTgChat" type="text" placeholder="-100123456789" />
+            <input id="notifTgChat" class="field-input" type="text" placeholder="-100123456789" />
           </label>
         </div>
         <div class="field-row">
           <label class="field" style="flex:1">
             <span>通用 Webhook URL</span>
-            <input id="notifGeneric" type="text" placeholder="https://..." />
+            <input id="notifGeneric" class="field-input" type="text" placeholder="https://..." />
           </label>
           <label class="field" style="flex:1">
             <span>GitHub Webhook Secret</span>
-            <input id="notifGhSecret" type="password" placeholder="POST /events/github" />
+            <input id="notifGhSecret" class="field-input" type="password" placeholder="POST /events/github" />
           </label>
         </div>
         <div class="muted" id="notifHint"></div>

@@ -492,7 +492,8 @@ export class KovraDaemonServer {
         if (body.autoRun === true) {
           void this.runtime.orchestrator
             .runTask(task.id, {
-              driverId: typeof body.driverId === "string" ? body.driverId : undefined,
+              driverId: typeof body.driverId === "string" && body.driverId ? body.driverId : undefined,
+              role: (typeof body.role === "string" ? body.role : undefined) as AgentRole | undefined,
             })
             .catch(() => {});
         }
@@ -663,6 +664,30 @@ export class KovraDaemonServer {
         const task = await this.runtime.orchestrator.runTask(taskId, {
           driverId: typeof body.driverId === "string" ? body.driverId : undefined,
         });
+        sendJson(res, 200, { task });
+        return;
+      }
+
+      const dispatchMatch = /^\/tasks\/([^/]+)\/dispatch$/.exec(path);
+      if (method === "POST" && dispatchMatch) {
+        const taskId = decodeURIComponent(dispatchMatch[1]);
+        const body = await readJsonBody(req);
+        const instruction = typeof body.instruction === "string" ? body.instruction.trim() : "";
+        if (!instruction) {
+          sendJson(res, 400, { error: "Field 'instruction' is required" });
+          return;
+        }
+        const dispatchOpts = {
+          driverId: typeof body.driverId === "string" && body.driverId ? body.driverId : undefined,
+          role: (typeof body.role === "string" ? body.role : "implement") as AgentRole,
+          instruction,
+        };
+        if (body.async === true) {
+          void this.runtime.orchestrator.dispatch(taskId, dispatchOpts).catch(() => {});
+          sendJson(res, 202, { accepted: true, taskId });
+          return;
+        }
+        const task = await this.runtime.orchestrator.dispatch(taskId, dispatchOpts);
         sendJson(res, 200, { task });
         return;
       }
