@@ -288,10 +288,48 @@ h4.md-h, h5.md-h { font-size: 14px; }
 
 /* === Slide-Over Right Inspector Drawer (Hidden by Default) === */
 .inspector {
-  width: 480px; max-width: 48vw; flex-shrink: 0;
+  width: 560px; max-width: 54vw; flex-shrink: 0;
   border-left: 1px solid var(--border); background: var(--surface);
   display: flex; flex-direction: column; min-height: 0;
 }
+
+.agent-detail-root { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; }
+.agent-summary-card {
+  padding: 10px 12px; border-radius: 10px; background: var(--bg); border: 1px solid var(--border);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.agent-metrics { display: flex; flex-wrap: wrap; gap: 10px; font-family: var(--mono); font-size: 11px; color: var(--muted); }
+.run-switcher { display: flex; flex-wrap: wrap; gap: 6px; }
+.run-pill {
+  padding: 4px 9px; border-radius: 7px; border: 1px solid var(--border);
+  background: var(--bg); color: var(--text-soft); font-family: var(--mono); font-size: 11px;
+  cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+}
+.run-pill:hover { border-color: var(--border-strong); color: var(--text); }
+.run-pill.active { background: var(--accent-bg); border-color: rgba(110, 123, 242, 0.55); color: #e0e7ff; font-weight: 600; }
+
+.subtab-bar {
+  display: flex; gap: 4px; border-bottom: 1px solid var(--border); padding-bottom: 6px;
+}
+.subtab-btn {
+  background: transparent; border: none; color: var(--muted); font-size: 12px;
+  padding: 5px 10px; border-radius: 6px; cursor: pointer;
+}
+.subtab-btn:hover { color: var(--text-soft); background: rgba(255, 255, 255, 0.04); }
+.subtab-btn.active { color: var(--text); background: var(--surface-2); font-weight: 600; }
+
+.agent-subpanel { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+.report-card {
+  padding: 12px 14px; border-radius: 9px; background: var(--bg); border: 1px solid var(--border);
+  font-size: 13.5px; line-height: 1.65; color: var(--text);
+}
+.agent-badge-mini {
+  font-family: var(--mono); font-size: 11px; color: var(--text-soft);
+  padding: 1px 6px; border-radius: 5px; background: var(--surface-2); border: 1px solid var(--border);
+  white-space: nowrap;
+}
+.trace-details > summary { cursor: pointer; color: var(--text-soft); font-size: 11px; margin-top: 3px; }
+.trace-details pre { margin: 4px 0 0; white-space: pre-wrap; word-break: break-word; font-size: 11px; color: var(--text); }
 .inspector-header {
   height: 44px; padding: 0 12px; border-bottom: 1px solid var(--border);
   display: flex; align-items: center; justify-content: space-between;

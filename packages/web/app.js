@@ -10,8 +10,12 @@ const state = {
   activeWorkers: [],
   liveTickerByTask: {},
   drawerOpen: false,
-  drawerTab: "tasks",
+  drawerTab: "agent",
+  agentSubtab: "report",
   selectedTaskId: null,
+  selectedRunId: null,
+  selectedTaskDetail: null,
+  selectedDiffSnapshot: null,
   traceEvents: [],
 };
 
@@ -35,11 +39,17 @@ const els = {
 
   inspectorDrawer: document.getElementById("inspectorDrawer"),
   btnCloseDrawer: document.getElementById("btnCloseDrawer"),
+  agentEmptyState: document.getElementById("agentEmptyState"),
+  agentDetailRoot: document.getElementById("agentDetailRoot"),
+  agentSummaryCard: document.getElementById("agentSummaryCard"),
+  runSwitcher: document.getElementById("runSwitcher"),
+  subpanelReport: document.getElementById("subpanel-report"),
+  subpanelHandoff: document.getElementById("subpanel-handoff"),
+  subpanelDiff: document.getElementById("subpanel-diff"),
+
   drawerTaskCount: document.getElementById("drawerTaskCount"),
   btnStopAll: document.getElementById("btnStopAll"),
   drawerTaskList: document.getElementById("drawerTaskList"),
-  diffPanelContent: document.getElementById("diffPanelContent"),
-  traceHeaderMeta: document.getElementById("traceHeaderMeta"),
   traceFilter: document.getElementById("traceFilter"),
   traceAutoScroll: document.getElementById("traceAutoScroll"),
   traceStream: document.getElementById("traceStream"),
@@ -71,13 +81,30 @@ function fmtTime(ts) {
   return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
 }
 
+function fmtDuration(startMs, endMs) {
+  if (!startMs) return "-";
+  const ms = Math.max(0, (endMs || Date.now()) - startMs);
+  if (ms < 1000) return `${ms}ms`;
+  const sec = Math.floor(ms / 1000);
+  if (sec < 60) return `${sec}s`;
+  const min = Math.floor(sec / 60);
+  return `${min}m ${sec % 60}s`;
+}
+
+function fmtTokens(n) {
+  if (!n) return "0";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return String(n);
+}
+
 function isTaskActive(t) {
   return t.status === "RUNNING" || t.status === "VERIFYING" || t.status === "HANDING_OFF";
 }
 
 function statusTagClass(status) {
-  if (status === "READY_FOR_HUMAN" || status === "DONE") return "tag-ok";
-  if (status === "FAILED" || status === "CANCELLED") return "tag-err";
+  if (status === "READY_FOR_HUMAN" || status === "DONE" || status === "COMPLETED") return "tag-ok";
+  if (status === "FAILED" || status === "CANCELLED" || status === "FAILED_QUOTA" || status === "FAILED_ERROR" || status === "INTERRUPTED") return "tag-err";
   if (status === "RUNNING" || status === "VERIFYING" || status === "HANDING_OFF") return "tag-info";
   return "tag-warn";
 }
@@ -93,6 +120,12 @@ function statusLabel(status) {
     DONE: "已合并",
     CANCELLED: "已停止",
     FAILED: "失败",
+    COMPLETED: "已完成",
+    INTERRUPTED: "已中断",
+    FAILED_QUOTA: "429限流",
+    FAILED_LOOP: "死循环切换",
+    FAILED_STALL: "超时切换",
+    FAILED_ERROR: "异常",
   };
   return map[status] || status;
 }
@@ -126,9 +159,14 @@ async function refreshAll(opts = {}) {
     renderTopbar();
     renderConversation(opts.scrollToBottom === true);
     renderAttentionStrip();
+
     if (state.drawerOpen) {
       renderDrawerTasks();
       renderDrawerDrivers();
+      if (state.drawerTab === "agent" && state.selectedTaskId && state.tasksById[state.selectedTaskId]) {
+        state.selectedTaskDetail = state.tasksById[state.selectedTaskId];
+        renderAgentInspector();
+      }
     }
   } catch (err) {
     appendEventLog(`[ui.error] ${err.message}`);
@@ -160,7 +198,7 @@ function renderTopbar() {
   els.tasksBadge.textContent = String(attentionCount);
 }
 
-// === Conversation Stream (Clean, Editorial, Progressive Disclosure) ===
+// === Conversation Stream ===
 function extractReferencedTaskIds(msg) {
   const ids = new Set();
   if (Array.isArray(msg.toolCalls)) {
@@ -187,10 +225,15 @@ function renderFocusTaskCard(task, opts = {}) {
           ? "state-failed"
           : "";
 
-  const driverTag = task.activeDriverId || (task.runs?.at(-1)?.driverId ?? "");
+  const lastRun = task.runs?.at(-1);
+  const driverName = task.activeDriverId || lastRun?.driverId || "worker";
+  const roleName = lastRun?.role || "";
+  const durStr = lastRun ? fmtDuration(lastRun.startedAt, lastRun.endedAt) : "";
+  const agentBadge = `<span class="agent-badge-mini">${esc(driverName)}${roleName ? ` · ${esc(roleName)}` : ""}${durStr ? ` · ${durStr}` : ""}</span>`;
+
   const ticker = active
     ? `<div class="focus-ticker" id="ticker-${esc(task.id)}">${esc(
-        state.liveTickerByTask[task.id] || `⚡ [${driverTag || "worker"}] 正在后台执行...`,
+        state.liveTickerByTask[task.id] || `⚡ [${driverName}] 正在后台执行...`,
       )}</div>`
     : "";
 
@@ -218,12 +261,13 @@ function renderFocusTaskCard(task, opts = {}) {
     <div class="focus-card-row">
       <div class="focus-card-left">
         <span class="status-tag ${statusTagClass(task.status)}">${statusLabel(task.status)}</span>
+        ${agentBadge}
         <span class="focus-card-title" title="${esc(task.goal)}">${esc(task.goal)}</span>
       </div>
       <div class="focus-card-actions">
         ${active ? `<button type="button" class="btn-xs btn-danger" onclick="window.cancelTask('${esc(task.id)}')">■ 停止</button>` : ""}
-        <button type="button" class="btn-xs" onclick="window.openTaskDrawer('${esc(task.id)}','trace')">过程</button>
-        <button type="button" class="btn-xs" onclick="window.openTaskDrawer('${esc(task.id)}','diff')">Diff</button>
+        <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(task.id)}','${active ? "timeline" : "report"}')">Agent 详情</button>
+        <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(task.id)}','diff')">Diff</button>
         ${canMerge && !opts.hideMerge ? `<button type="button" class="btn-xs btn-ok" onclick="window.mergeTask('${esc(task.id)}')">✓ 合并</button>` : ""}
       </div>
     </div>
@@ -248,12 +292,11 @@ function renderConversation(forceScroll) {
   if (state.messages.length === 0) {
     els.chatFeed.innerHTML = `<div class="welcome-box">
       <h1>今天想让 Kovra 推进什么？</h1>
-      <p>直接描述目标即可。超级大脑会在隔离 Git Worktree 里异步调度 Codex / Claude Code 并行执行、自动容灾接力与验证；其余细节默认收起，只在需要你关注或验收时浮现。</p>
+      <p>直接描述目标即可。超级大脑会在隔离 Git Worktree 里异步调度 Codex / Claude Code 并行执行、自动容灾接力与验证；点击任意任务卡片上的「Agent 详情」随时可深挖执行过程。</p>
     </div>`;
     return;
   }
 
-  // Deduplicate inline task cards so each task renders inline once at its latest assistant mention.
   const latestMsgForTask = {};
   state.messages.forEach((m, idx) => {
     if (m.role === "assistant") {
@@ -278,16 +321,19 @@ function renderConversation(forceScroll) {
         </details>`;
       }
 
-      // Assistant turn
       const tools = Array.isArray(m.toolCalls) ? m.toolCalls : [];
       const toolDisclosure =
         tools.length > 0
           ? `<details class="tool-disclosure">
-              <summary>▸ 后台执行了 ${tools.length} 项调度操作（点击展开详情）</summary>
+              <summary>▸ 后台执行了 ${tools.length} 项调度操作（点击展开并可点进 Agent 详情）</summary>
               <div class="tool-disclosure-body">${tools
                 .map((tc) => {
                   const taskRef = tc?.result?.taskId || tc?.args?.taskId || "";
-                  return `<div class="tool-line"><span class="${tc.ok ? "ok" : "err"}">${tc.ok ? "✓" : "✕"}</span><span>${esc(tc.tool)}</span>${taskRef ? `<span class="muted">${esc(taskRef)}</span>` : ""}</div>`;
+                  const driverRef = tc?.result?.driverId || tc?.args?.driverId || "";
+                  const link = taskRef
+                    ? `<button type="button" class="inline-task-link" data-open-task="${esc(taskRef)}">${esc(taskRef)}</button>`
+                    : "";
+                  return `<div class="tool-line"><span class="${tc.ok ? "ok" : "err"}">${tc.ok ? "✓" : "✕"}</span><span>${esc(tc.tool)}</span>${driverRef ? `<span class="muted">${esc(driverRef)}</span>` : ""}${link}</div>`;
                 })
                 .join("")}</div>
             </details>`
@@ -320,7 +366,6 @@ function renderConversation(forceScroll) {
   }
 }
 
-// === Attention Strip above Composer (ONLY shows live running tasks or open escalations!) ===
 function renderAttentionStrip() {
   const needsAttention = state.tasks.filter(
     (t) => isTaskActive(t) || t.status === "WAITING_APPROVAL",
@@ -337,8 +382,8 @@ function renderAttentionStrip() {
     .join("");
 }
 
-// === Right Slide-Over Drawer (Hidden by Default) ===
-function openDrawer(tab = "tasks") {
+// === Slide-Over Drawer & Rich Agent Inspector ===
+function openDrawer(tab = "agent") {
   state.drawerOpen = true;
   state.drawerTab = tab;
   els.inspectorDrawer.classList.remove("hidden");
@@ -359,20 +404,206 @@ function switchDrawerTab(tab) {
   document.querySelectorAll(".inspector-tabs .tab-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.getAttribute("data-tab") === tab);
   });
-  ["tasks", "diff", "trace", "system"].forEach((name) => {
+  ["agent", "tasks", "system"].forEach((name) => {
     document.getElementById(`panel-${name}`)?.classList.toggle("hidden", name !== tab);
   });
 }
 
-window.openTaskDrawer = async (taskId, tab = "diff") => {
+function switchAgentSubtab(subtab) {
+  state.agentSubtab = subtab;
+  document.querySelectorAll("[data-agent-subtab]").forEach((btn) => {
+    btn.classList.toggle("active", btn.getAttribute("data-agent-subtab") === subtab);
+  });
+  ["report", "timeline", "handoff", "diff"].forEach((name) => {
+    document.getElementById(`subpanel-${name}`)?.classList.toggle("hidden", name !== subtab);
+  });
+}
+
+window.openAgentDetail = async (taskId, subtab = "report") => {
   state.selectedTaskId = taskId;
-  openDrawer(tab);
-  if (tab === "diff") {
-    await loadDiffPanel(taskId);
-  } else if (tab === "trace") {
-    await loadTracePanel(taskId);
+  state.selectedRunId = null;
+  openDrawer("agent");
+  switchAgentSubtab(subtab);
+  els.agentEmptyState.classList.add("hidden");
+  els.agentDetailRoot.classList.remove("hidden");
+  els.agentSummaryCard.innerHTML = `<div class="muted">加载 ${esc(taskId)} 的 Agent 执行详情...</div>`;
+
+  try {
+    const [{ task }, { events }, diffRes] = await Promise.all([
+      api(`/tasks/${encodeURIComponent(taskId)}`),
+      api(`/tasks/${encodeURIComponent(taskId)}/events?limit=400`),
+      api(`/tasks/${encodeURIComponent(taskId)}/diff`).catch(() => ({ snapshot: null })),
+    ]);
+    state.selectedTaskDetail = task;
+    state.traceEvents = events || [];
+    state.selectedDiffSnapshot = diffRes.snapshot || null;
+    state.selectedRunId = task.runs?.at(-1)?.id || null;
+    renderAgentInspector();
+  } catch (err) {
+    els.agentSummaryCard.innerHTML = `<div class="status-tag tag-err">加载失败：${esc(err.message)}</div>`;
   }
 };
+
+window.selectAgentRun = (runId) => {
+  state.selectedRunId = runId || null;
+  renderAgentInspector();
+};
+
+function renderAgentInspector() {
+  const task = state.selectedTaskDetail;
+  if (!task) {
+    els.agentEmptyState.classList.remove("hidden");
+    els.agentDetailRoot.classList.add("hidden");
+    return;
+  }
+
+  els.agentEmptyState.classList.add("hidden");
+  els.agentDetailRoot.classList.remove("hidden");
+
+  const runs = task.runs || [];
+  const activeRun =
+    runs.find((r) => r.id === state.selectedRunId) || runs.at(-1) || null;
+  const active = isTaskActive(task);
+  const canMerge = task.status === "READY_FOR_HUMAN" && task.branchName?.startsWith("kovra/");
+  const canClean = !active && task.branchName?.startsWith("kovra/");
+
+  // 1. Agent Overview Header Card
+  els.agentSummaryCard.innerHTML = `
+    <div class="focus-card-row">
+      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+        <span class="status-tag ${statusTagClass(task.status)}">${statusLabel(task.status)}</span>
+        <strong style="font-family:var(--mono);font-size:12.5px">${esc(task.id)}</strong>
+        ${activeRun ? `<span class="agent-badge-mini">${esc(activeRun.driverId)} · ${esc(activeRun.role)}</span>` : ""}
+      </div>
+      <div style="display:flex;gap:5px;flex-wrap:wrap">
+        ${active ? `<button type="button" class="btn-xs btn-danger" onclick="window.cancelTask('${esc(task.id)}')">■ 停止</button>` : ""}
+        ${canMerge ? `<button type="button" class="btn-xs btn-ok" onclick="window.mergeTask('${esc(task.id)}')">✓ 合并</button>` : ""}
+        <button type="button" class="btn-xs" onclick="window.triggerHandoff('${esc(task.id)}')">接力</button>
+        <button type="button" class="btn-xs" onclick="window.triggerConsult('${esc(task.id)}')">跨模型咨询</button>
+        ${canClean ? `<button type="button" class="btn-subtle" onclick="window.cleanupWorktree('${esc(task.id)}')">清理</button>` : ""}
+      </div>
+    </div>
+    <div style="font-size:13px;line-height:1.45">${esc(task.goal)}</div>
+    <div class="agent-metrics">
+      <span>分支: ${esc(task.branchName)}</span>
+      <span>执行次数: ${runs.length}</span>
+      <span>接力: ${(task.handoffHistory || []).length}</span>
+      ${activeRun ? `<span>耗时: ${fmtDuration(activeRun.startedAt, activeRun.endedAt)}</span>` : ""}
+      ${activeRun?.usage ? `<span>Tokens: ${fmtTokens(activeRun.usage.inputTokens)} in / ${fmtTokens(activeRun.usage.outputTokens)} out</span>` : ""}
+    </div>
+  `;
+
+  // 2. Per-Run Switcher (switch cleanly across handoff chain, e.g. claude-code -> codex!)
+  if (runs.length === 0) {
+    els.runSwitcher.innerHTML = `<span class="muted">尚无 Agent 运行记录</span>`;
+  } else {
+    els.runSwitcher.innerHTML =
+      runs
+        .map((r, idx) => {
+          const isSel = activeRun && r.id === activeRun.id;
+          return `<button type="button" class="run-pill ${isSel ? "active" : ""}" onclick="window.selectAgentRun('${esc(r.id)}')">
+            <span>#${idx + 1} ${esc(r.driverId)}</span>
+            <span class="muted">${esc(r.role)}</span>
+            <span class="status-tag ${statusTagClass(r.status)}">${statusLabel(r.status)}</span>
+          </button>`;
+        })
+        .join("") +
+      (runs.length > 1
+        ? `<button type="button" class="run-pill ${!state.selectedRunId ? "active" : ""}" onclick="window.selectAgentRun('')">全部 Run</button>`
+        : "");
+  }
+
+  // 3. Subpanel: Report (Full un-truncated Markdown report + Decisions + Dead-Ends + Consultations)
+  const reportParts = [];
+  if (activeRun) {
+    if (activeRun.errorMessage) {
+      reportParts.push(`<div class="focus-card state-failed"><div class="muted">错误 / 中断原因</div><div style="font-family:var(--mono);font-size:12px;color:#fca5a5">${esc(activeRun.errorMessage)}</div></div>`);
+    }
+    if (activeRun.summary) {
+      reportParts.push(`<div class="report-card">${renderMarkdown(activeRun.summary)}</div>`);
+    } else if (activeRun.status === "RUNNING") {
+      reportParts.push(`<div class="empty-hint">该 Agent（${esc(activeRun.driverId)}）仍在运行中，切换到「实时过程」标签查看实时命令流。</div>`);
+    } else {
+      reportParts.push(`<div class="empty-hint">本次运行暂无总结报告。</div>`);
+    }
+  } else {
+    reportParts.push(`<div class="empty-hint">该任务尚未启动 Agent 运行。</div>`);
+  }
+
+  if ((task.decisions || []).length > 0) {
+    reportParts.push(
+      `<details class="tool-disclosure" style="margin-left:0" open><summary>▸ 架构与实现决策 (${task.decisions.length})</summary><div class="tool-disclosure-body">${task.decisions
+        .map((d) => `<div><strong>[${esc(d.authorDriver)}]</strong> ${esc(d.summary)}</div>`)
+        .join("")}</div></details>`,
+    );
+  }
+  if ((task.deadEnds || []).length > 0) {
+    reportParts.push(
+      `<details class="tool-disclosure" style="margin-left:0"><summary>▸ 踩坑黑名单 (${task.deadEnds.length})</summary><div class="tool-disclosure-body">${task.deadEnds
+        .map((d) => `<div><strong>[${esc(d.driver)}] ${esc(d.approach)}</strong> → ${esc(d.reason)}</div>`)
+        .join("")}</div></details>`,
+    );
+  }
+  if ((task.consultations || []).length > 0) {
+    reportParts.push(
+      `<details class="tool-disclosure" style="margin-left:0" open><summary>▸ 跨模型只读咨询记录 (${task.consultations.length})</summary><div class="tool-disclosure-body">${task.consultations
+        .map(
+          (c) => `<div style="padding-bottom:8px;border-bottom:1px solid var(--border)">
+            <div class="muted">[Peer: ${esc(c.driverId)}] · ${fmtTime(c.createdAt)}</div>
+            <div style="margin:4px 0"><strong>问：</strong>${esc(c.question)}</div>
+            <div class="report-card" style="padding:8px 10px">${renderMarkdown(c.answer)}</div>
+          </div>`,
+        )
+        .join("")}</div></details>`,
+    );
+  }
+  els.subpanelReport.innerHTML = reportParts.join("");
+
+  // 4. Subpanel: Timeline (filtered by selectedRunId if one run is chosen!)
+  renderTraceStream();
+
+  // 5. Subpanel: Handoff Pack received by this run / task handoff history
+  const handoffs = task.handoffHistory || [];
+  if (handoffs.length === 0) {
+    els.subpanelHandoff.innerHTML = `<div class="empty-hint">该任务未发生跨 Agent 交班（单引擎直接运行）。</div>`;
+  } else {
+    els.subpanelHandoff.innerHTML = handoffs
+      .map((h) => {
+        const isForActiveRun = activeRun && activeRun.handoffInId === h.id;
+        return `<div class="report-card" style="${isForActiveRun ? "border-color:rgba(110,123,242,0.5)" : ""}">
+          <div class="focus-card-row" style="margin-bottom:6px">
+            <strong style="font-family:var(--mono);font-size:12px">${esc(h.id)} · ${esc(h.fromDriver)} → ${esc(h.toDriver || "auto")}</strong>
+            <span class="status-tag tag-warn">${esc(h.reason)}</span>
+          </div>
+          <div class="muted" style="margin-bottom:6px">交班时间：${fmtTime(h.createdAt)} · Commit: ${esc(h.workspaceSnapshot?.gitCommit || "-")}</div>
+          <div style="font-size:12.5px;margin-bottom:6px"><strong>交班指令：</strong>${esc(h.nextStepInstruction)}</div>
+          ${h.keyDecisions?.length ? `<div class="muted"><strong>传递决策：</strong>${esc(h.keyDecisions.join(" | "))}</div>` : ""}
+          ${h.deadEnds?.length ? `<div class="muted"><strong>传递黑名单：</strong>${esc(h.deadEnds.map((d) => `${d.approach}(${d.reason})`).join(" | "))}</div>` : ""}
+        </div>`;
+      })
+      .join("");
+  }
+
+  // 6. Subpanel: Live Diff
+  const snap = state.selectedDiffSnapshot;
+  if (!snap) {
+    els.subpanelDiff.innerHTML = `<div class="empty-hint">暂无 Diff 快照（Worktree 可能已清理）。</div>`;
+  } else {
+    const diffHtml = (snap.diffExcerpt || "(当前工作区无未提交 diff)")
+      .split("\n")
+      .map((line) => {
+        if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-add">${esc(line)}</span>`;
+        if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-del">${esc(line)}</span>`;
+        if (line.startsWith("@@") || line.startsWith("diff ")) return `<span class="diff-hdr">${esc(line)}</span>`;
+        return esc(line);
+      })
+      .join("\n");
+    els.subpanelDiff.innerHTML = `
+      <div class="muted">修改：${esc((snap.changedFiles || []).join(", ") || "无")} | 新建：${esc((snap.untrackedFiles || []).join(", ") || "无")}</div>
+      <pre class="diff-pre">${diffHtml}</pre>
+    `;
+  }
+}
 
 function renderDrawerTasks() {
   els.drawerTaskCount.textContent = `${state.tasks.length} 个任务`;
@@ -389,7 +620,7 @@ function renderDrawerTasks() {
       const active = isTaskActive(t);
       const canMerge = t.status === "READY_FOR_HUMAN" && t.branchName?.startsWith("kovra/");
       const canClean = !active && t.branchName?.startsWith("kovra/");
-      const runChain = (t.runs || []).map((r) => `${r.driverId}:${r.status}`).join(" → ") || "待运行";
+      const runChain = (t.runs || []).map((r) => `${r.driverId}:${statusLabel(r.status)}`).join(" → ") || "待运行";
       return `<div class="drawer-task-row">
         <div class="focus-card-row">
           <span class="drawer-task-meta">${esc(t.id)}</span>
@@ -399,11 +630,10 @@ function renderDrawerTasks() {
         <div class="drawer-task-meta">${esc(t.branchName)} · ${esc(runChain)}</div>
         <div class="drawer-task-actions">
           ${active ? `<button type="button" class="btn-xs btn-danger" onclick="window.cancelTask('${esc(t.id)}')">■ 停止</button>` : ""}
-          <button type="button" class="btn-xs" onclick="window.openTaskDrawer('${esc(t.id)}','trace')">过程</button>
-          <button type="button" class="btn-xs" onclick="window.openTaskDrawer('${esc(t.id)}','diff')">Diff</button>
+          <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(t.id)}','report')">Agent 详情</button>
+          <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(t.id)}','timeline')">实时过程</button>
+          <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(t.id)}','diff')">Diff</button>
           ${canMerge ? `<button type="button" class="btn-xs btn-ok" onclick="window.mergeTask('${esc(t.id)}')">✓ 合并</button>` : ""}
-          <button type="button" class="btn-xs" onclick="window.triggerHandoff('${esc(t.id)}')">接力</button>
-          <button type="button" class="btn-xs" onclick="window.triggerConsult('${esc(t.id)}')">咨询</button>
           ${canClean ? `<button type="button" class="btn-subtle" onclick="window.cleanupWorktree('${esc(t.id)}')">清理</button>` : ""}
         </div>
       </div>`;
@@ -416,14 +646,33 @@ function renderDrawerDrivers() {
     els.driverList.innerHTML = `<div class="muted">未注册驱动</div>`;
     return;
   }
+  // Aggregate per-driver stats from ledger tasks
+  const stats = {};
+  for (const t of state.tasks) {
+    for (const r of t.runs || []) {
+      const s = stats[r.driverId] || { total: 0, ok: 0, quota: 0, tokensIn: 0, tokensOut: 0 };
+      s.total += 1;
+      if (r.status === "COMPLETED") s.ok += 1;
+      if (r.status === "FAILED_QUOTA") s.quota += 1;
+      s.tokensIn += r.usage?.inputTokens || 0;
+      s.tokensOut += r.usage?.outputTokens || 0;
+      stats[r.driverId] = s;
+    }
+  }
+
   els.driverList.innerHTML = state.drivers
     .map((d) => {
       const cls = d.inCooldown ? "tag-warn" : d.available ? "tag-ok" : "tag-err";
       const label = d.inCooldown ? "冷却中" : d.available ? "就绪" : "不可用";
+      const st = stats[d.driverId];
+      const statLine = st
+        ? `累计 ${st.total} 次运行（成功 ${st.ok} · 429 ${st.quota} · ${fmtTokens(st.tokensIn + st.tokensOut)} tok）`
+        : "暂无运行记录";
       return `<div class="driver-row">
         <div>
           <div style="font-family:var(--mono);font-size:12.5px;font-weight:600">${esc(d.driverId)}</div>
           <div class="muted">${esc(d.protocol)} · ${esc(d.version || d.reason || "")}</div>
+          <div class="muted">${statLine}</div>
         </div>
         <div style="display:flex;align-items:center;gap:6px">
           <span class="status-tag ${cls}">${label}</span>
@@ -434,52 +683,7 @@ function renderDrawerDrivers() {
     .join("");
 }
 
-async function loadDiffPanel(taskId) {
-  els.diffPanelContent.innerHTML = `<div class="empty-hint">加载 ${esc(taskId)} 的 Diff...</div>`;
-  try {
-    const [{ task }, { snapshot }] = await Promise.all([
-      api(`/tasks/${encodeURIComponent(taskId)}`),
-      api(`/tasks/${encodeURIComponent(taskId)}/diff`),
-    ]);
-    const canMerge = task.status === "READY_FOR_HUMAN" && task.branchName?.startsWith("kovra/");
-    const diffHtml = (snapshot.diffExcerpt || "(当前工作区无未提交 diff)")
-      .split("\n")
-      .map((line) => {
-        if (line.startsWith("+") && !line.startsWith("+++")) return `<span class="diff-add">${esc(line)}</span>`;
-        if (line.startsWith("-") && !line.startsWith("---")) return `<span class="diff-del">${esc(line)}</span>`;
-        if (line.startsWith("@@") || line.startsWith("diff ")) return `<span class="diff-hdr">${esc(line)}</span>`;
-        return esc(line);
-      })
-      .join("\n");
-
-    els.diffPanelContent.innerHTML = `
-      <div class="focus-card-row">
-        <strong style="font-family:var(--mono);font-size:12.5px">${esc(task.id)} · ${esc(task.branchName)}</strong>
-        ${canMerge ? `<button type="button" class="btn-xs btn-ok" onclick="window.mergeTask('${esc(task.id)}')">✓ 合并到主分支</button>` : ""}
-      </div>
-      <div class="muted">修改：${esc((snapshot.changedFiles || []).join(", ") || "无")} | 新建：${esc((snapshot.untrackedFiles || []).join(", ") || "无")}</div>
-      ${
-        task.decisions.length > 0
-          ? `<details class="tool-disclosure" style="margin-left:0"><summary>▸ 关键决策 (${task.decisions.length})</summary><div class="tool-disclosure-body">${task.decisions
-              .map((d) => `<div>[${esc(d.authorDriver)}] ${esc(d.summary)}</div>`)
-              .join("")}</div></details>`
-          : ""
-      }
-      ${
-        task.deadEnds.length > 0
-          ? `<details class="tool-disclosure" style="margin-left:0"><summary>▸ 踩坑黑名单 (${task.deadEnds.length})</summary><div class="tool-disclosure-body">${task.deadEnds
-              .map((d) => `<div>[${esc(d.driver)}] ${esc(d.approach)} → ${esc(d.reason)}</div>`)
-              .join("")}</div></details>`
-          : ""
-      }
-      <pre class="diff-pre">${diffHtml}</pre>
-    `;
-  } catch (err) {
-    els.diffPanelContent.innerHTML = `<div class="empty-hint">加载失败：${esc(err.message)}</div>`;
-  }
-}
-
-// === Live Worker Trace Panel ===
+// === Live Worker Trace Stream ===
 function formatTicker(driverId, eventType, payload) {
   const p = payload || {};
   const tag = driverId || "worker";
@@ -487,9 +691,7 @@ function formatTicker(driverId, eventType, payload) {
     const cmd = p.args && typeof p.args === "object" && p.args.command ? p.args.command : JSON.stringify(p.args || "");
     return `🔧 [${tag}] ${p.tool || "tool"}: ${String(cmd).slice(0, 110)}`;
   }
-  if (eventType === "tool_result") {
-    return `${p.ok ? "✓" : "✕"} [${tag}] ${p.tool || "tool"}`;
-  }
+  if (eventType === "tool_result") return `${p.ok ? "✓" : "✕"} [${tag}] ${p.tool || "tool"}`;
   if (eventType === "message") return `💬 [${tag}] ${String(p.text || "").slice(0, 110)}`;
   if (eventType === "thinking") return `🧠 [${tag}] ${String(p.text || "").slice(0, 110)}`;
   if (eventType === "quota_error") return `🚨 [${tag}] 429 限流，准备自动接力...`;
@@ -497,6 +699,7 @@ function formatTicker(driverId, eventType, payload) {
 }
 
 function renderTraceItem(evt) {
+  if (state.selectedRunId && evt.runId && evt.runId !== state.selectedRunId) return "";
   const type = evt.eventType;
   const p = evt.payload || {};
   const filter = els.traceFilter.value;
@@ -535,41 +738,31 @@ function renderTraceItem(evt) {
   } else if (type === "verification") {
     cls = p.ok ? "t-ok" : "t-err";
     title = `${p.ok ? "✅" : "❌"} verify (exit ${p.exitCode})`;
-    body = `$ ${p.command}\n${String(p.stdout || "").slice(0, 800)}\n${String(p.stderr || "").slice(0, 500)}`.trim();
+    body = `$ ${p.command}\n${String(p.stdout || "")}\n${String(p.stderr || "")}`.trim();
   } else if (type === "usage") {
     title = `📊 usage`;
-    body = `in=${p.inputTokens ?? 0}, out=${p.outputTokens ?? 0}, cost=$${p.costUsd ?? 0}`;
+    body = `in=${fmtTokens(p.inputTokens)}, out=${fmtTokens(p.outputTokens)}, cost=$${p.costUsd ?? 0}`;
   } else {
     body = JSON.stringify(p);
   }
 
+  const bodyHtml =
+    body.length > 320
+      ? `<div>${esc(body.slice(0, 320))}…</div><details class="trace-details"><summary>展开完整内容 (${body.length} 字符)</summary><pre>${esc(body)}</pre></details>`
+      : `<div>${esc(body)}</div>`;
+
   return `<div class="trace-item ${cls}">
     <div class="trace-item-head"><span>${esc(title)}</span><span>${fmtTime(evt.createdAt || Date.now())}</span></div>
-    <div>${esc(body.slice(0, 1400))}</div>
+    ${bodyHtml}
   </div>`;
 }
 
 function renderTraceStream() {
   if (!state.selectedTaskId) return;
   const html = state.traceEvents.map(renderTraceItem).filter(Boolean).join("");
-  els.traceStream.innerHTML = html || `<div class="empty-hint">暂无匹配的实时事件。</div>`;
+  els.traceStream.innerHTML = html || `<div class="empty-hint">该 Run 暂无匹配的实时事件。</div>`;
   if (els.traceAutoScroll.checked) {
     els.traceStream.scrollTop = els.traceStream.scrollHeight;
-  }
-}
-
-async function loadTracePanel(taskId) {
-  els.traceHeaderMeta.textContent = `${taskId} · 加载中...`;
-  try {
-    const [{ task }, { events }] = await Promise.all([
-      api(`/tasks/${encodeURIComponent(taskId)}`),
-      api(`/tasks/${encodeURIComponent(taskId)}/events?limit=250`),
-    ]);
-    els.traceHeaderMeta.textContent = `${task.id} · ${statusLabel(task.status)}`;
-    state.traceEvents = events || [];
-    renderTraceStream();
-  } catch (err) {
-    els.traceStream.innerHTML = `<div class="empty-hint">加载失败：${esc(err.message)}</div>`;
   }
 }
 
@@ -634,6 +827,9 @@ window.triggerConsult = async (taskId) => {
   });
   alert(`[${res.consultation.driverId} 审查意见]\n\n${res.consultation.answer}`);
   await refreshAll();
+  if (state.selectedTaskId === taskId) {
+    await window.openAgentDetail(taskId, "report");
+  }
 };
 
 window.clearCooldown = async (driverId) => {
@@ -691,12 +887,11 @@ els.chatForm.addEventListener("submit", (e) => {
   void sendChat(els.chatInput.value);
 });
 
-// Delegate clicks on inline task ID pills inside Markdown replies
 els.chatFeed.addEventListener("click", (e) => {
   const btn = e.target.closest("[data-open-task]");
   if (btn) {
     const id = btn.getAttribute("data-open-task");
-    if (id) void window.openTaskDrawer(id, "diff");
+    if (id) void window.openAgentDetail(id, "report");
   }
 });
 
@@ -718,7 +913,7 @@ els.btnToggleTasks.addEventListener("click", () => {
 
 els.btnActiveStatus.addEventListener("click", () => {
   const running = state.tasks.find(isTaskActive);
-  if (running) void window.openTaskDrawer(running.id, "trace");
+  if (running) void window.openAgentDetail(running.id, "timeline");
   else openDrawer("tasks");
 });
 
@@ -726,10 +921,13 @@ els.btnCloseDrawer.addEventListener("click", closeDrawer);
 
 document.querySelectorAll(".inspector-tabs .tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
-    const tab = btn.getAttribute("data-tab") || "tasks";
-    switchDrawerTab(tab);
-    if (tab === "diff" && state.selectedTaskId) void loadDiffPanel(state.selectedTaskId);
-    if (tab === "trace" && state.selectedTaskId) void loadTracePanel(state.selectedTaskId);
+    switchDrawerTab(btn.getAttribute("data-tab") || "agent");
+  });
+});
+
+document.querySelectorAll("[data-agent-subtab]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    switchAgentSubtab(btn.getAttribute("data-agent-subtab") || "report");
   });
 });
 
@@ -944,7 +1142,7 @@ function connectSse() {
         el.textContent = summary;
       });
 
-      if (state.drawerOpen && state.drawerTab === "trace" && state.selectedTaskId === taskId) {
+      if (state.drawerOpen && state.drawerTab === "agent" && state.selectedTaskId === taskId) {
         state.traceEvents.push({
           taskId,
           runId: evt.runId,
@@ -953,8 +1151,10 @@ function connectSse() {
           payload: inner,
           createdAt: evt.timestamp || Date.now(),
         });
-        if (state.traceEvents.length > 400) state.traceEvents.shift();
-        renderTraceStream();
+        if (state.traceEvents.length > 500) state.traceEvents.shift();
+        if (state.agentSubtab === "timeline") {
+          renderTraceStream();
+        }
       }
     } catch {
       // ignore

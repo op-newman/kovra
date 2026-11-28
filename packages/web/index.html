@@ -69,20 +69,53 @@
       </div>
     </main>
 
-    <!-- Slide-Over Right Drawer: CLOSED BY DEFAULT. Opens only when you inspect a task, trace, diff, or system fleet. -->
+    <!-- Slide-Over Right Drawer: CLOSED BY DEFAULT. Opens only when you inspect an Agent, task, trace, diff, or system fleet. -->
     <aside class="inspector hidden" id="inspectorDrawer">
       <div class="inspector-header">
         <div class="inspector-tabs" role="tablist">
-          <button class="tab-btn active" data-tab="tasks">任务</button>
-          <button class="tab-btn" data-tab="diff">Diff</button>
-          <button class="tab-btn" data-tab="trace">实时过程</button>
-          <button class="tab-btn" data-tab="system">系统</button>
+          <button class="tab-btn active" data-tab="agent">Agent 详情</button>
+          <button class="tab-btn" data-tab="tasks">全部任务</button>
+          <button class="tab-btn" data-tab="system">引擎池</button>
         </div>
         <button class="icon-btn" id="btnCloseDrawer" title="收起侧边栏">✕</button>
       </div>
 
-      <!-- Tab 1: Compact Task List -->
-      <div class="inspector-panel" id="panel-tasks">
+      <!-- Tab 1: Rich Per-Run Agent Execution Inspector -->
+      <div class="inspector-panel" id="panel-agent">
+        <div id="agentEmptyState" class="empty-hint">点击对话或任务列表中的任意任务，即可详细查看每个被调度 Agent 的报告、实时过程、交班单与 Diff。</div>
+        <div id="agentDetailRoot" class="agent-detail-root hidden">
+          <div class="agent-summary-card" id="agentSummaryCard"></div>
+          <div class="run-switcher" id="runSwitcher"></div>
+          <div class="subtab-bar">
+            <button class="subtab-btn active" data-agent-subtab="report">执行报告</button>
+            <button class="subtab-btn" data-agent-subtab="timeline">实时过程</button>
+            <button class="subtab-btn" data-agent-subtab="handoff">交班单</button>
+            <button class="subtab-btn" data-agent-subtab="diff">代码 Diff</button>
+          </div>
+
+          <div class="agent-subpanel" id="subpanel-report"></div>
+
+          <div class="agent-subpanel hidden" id="subpanel-timeline">
+            <div class="panel-toolbar" style="padding-bottom:8px">
+              <select id="traceFilter" class="mini-select">
+                <option value="all">全部事件</option>
+                <option value="tools">仅命令/工具</option>
+                <option value="messages">仅消息/思考</option>
+                <option value="alerts">仅报错/验证</option>
+              </select>
+              <label class="mini-check"><input type="checkbox" id="traceAutoScroll" checked /> 自动滚屏</label>
+            </div>
+            <div class="trace-stream" id="traceStream"></div>
+          </div>
+
+          <div class="agent-subpanel hidden" id="subpanel-handoff"></div>
+
+          <div class="agent-subpanel hidden" id="subpanel-diff"></div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Compact Task List -->
+      <div class="inspector-panel hidden" id="panel-tasks">
         <div class="panel-toolbar">
           <span class="muted" id="drawerTaskCount">0 个任务</span>
           <button class="btn-subtle btn-danger-text hidden" id="btnStopAll">全部急停</button>
@@ -90,36 +123,10 @@
         <div class="drawer-list" id="drawerTaskList"></div>
       </div>
 
-      <!-- Tab 2: Live Diff & Ledger Details -->
-      <div class="inspector-panel hidden" id="panel-diff">
-        <div id="diffPanelContent" class="diff-panel-content">
-          <div class="empty-hint">点击对话或任务列表中的任意任务查看 Diff。</div>
-        </div>
-      </div>
-
-      <!-- Tab 3: Live Worker Execution Trace -->
-      <div class="inspector-panel hidden" id="panel-trace">
-        <div class="panel-toolbar">
-          <div class="muted" id="traceHeaderMeta">未选择任务</div>
-          <div style="display:flex;align-items:center;gap:6px">
-            <select id="traceFilter" class="mini-select">
-              <option value="all">全部</option>
-              <option value="tools">命令/工具</option>
-              <option value="messages">消息/思考</option>
-              <option value="alerts">报错/验证</option>
-            </select>
-            <label class="mini-check"><input type="checkbox" id="traceAutoScroll" checked /> 滚屏</label>
-          </div>
-        </div>
-        <div class="trace-stream" id="traceStream">
-          <div class="empty-hint">点击任务上的「过程」即可实时追踪 Codex / Claude 执行日志。</div>
-        </div>
-      </div>
-
-      <!-- Tab 4: System Fleet & Raw SSE Log (tucked away out of sight!) -->
+      <!-- Tab 3: System Fleet & Raw SSE Log -->
       <div class="inspector-panel hidden" id="panel-system">
         <div class="sys-section">
-          <div class="sys-label">异构执行引擎池</div>
+          <div class="sys-label">异构执行引擎池（含历史运行统计）</div>
           <div id="driverList" class="driver-list"></div>
         </div>
         <div class="sys-section" style="flex:1;min-height:0;display:flex;flex-direction:column">
