@@ -148,7 +148,7 @@ export class CodexAppServerClient {
 
   async *runTurn(
     input: WorkerRunInput,
-    options: { defaultModel?: string; reuseWarmThread?: boolean } = {},
+    options: { defaultModel?: string; defaultEffort?: string; reuseWarmThread?: boolean } = {},
   ): AsyncIterable<NormalizedAgentEvent> {
     await this.ensureConnected();
 
@@ -160,6 +160,7 @@ export class CodexAppServerClient {
           : "danger-full-access";
     const approvalPolicy = input.permissionMode === "full-auto" ? "never" : "on-request";
     const model = input.model ?? options.defaultModel ?? null;
+    const effort = input.reasoningEffort ?? options.defaultEffort ?? null;
 
     let threadId = options.reuseWarmThread ? this.threadByTaskId.get(input.taskId) : undefined;
     if (!threadId) {
@@ -209,6 +210,7 @@ export class CodexAppServerClient {
         threadId,
         cwd: input.worktreePath,
         model,
+        effort,
         approvalPolicy,
         input: [{ type: "text", text: input.prompt, text_elements: [] }],
       })) as { turn?: { id?: string } };

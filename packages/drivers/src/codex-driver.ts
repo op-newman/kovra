@@ -2,6 +2,7 @@ import { createInterface } from "node:readline";
 import {
   isQuotaErrorMessage,
   type AgentDriver,
+  type AgentRole,
   type DriverHealth,
   type DriverProfile,
   type NormalizedAgentEvent,
@@ -29,9 +30,21 @@ export interface CodexDriverOptions {
   transport?: "auto" | "app-server" | "exec";
   /** Reuse warm app-server thread across follow-up turns on the same task (default true). */
   reuseWarmThreads?: boolean;
+  /**
+   * Role-tiered Codex reasoning effort (inspired by Codex Multi-Agent V2):
+   * defaults to `{ research: "low", review: "medium", verify: "low" }` so lightweight
+   * exploration/review turns stay fast while heavy coding/architecture runs keep full reasoning.
+   */
+  effortByRole?: Partial<Record<AgentRole, string>>;
   /** Optional pre-built app-server client (for testing). */
   appServerClient?: CodexAppServerClient;
 }
+
+const DEFAULT_EFFORT_BY_ROLE: Partial<Record<AgentRole, string>> = {
+  research: "low",
+  review: "medium",
+  verify: "low",
+};
 
 export class CodexDriver implements AgentDriver {
   readonly profile: DriverProfile = {
@@ -49,6 +62,7 @@ export class CodexDriver implements AgentDriver {
   private readonly extraArgs: string[];
   private readonly transport: "auto" | "app-server" | "exec";
   private readonly reuseWarmThreads: boolean;
+  private readonly effortByRole: Partial<Record<AgentRole, string>>;
   private appServerClient?: CodexAppServerClient;
   private appServerDisabled = false;
   private readonly activeProcesses = new Map<string, () => void>();
@@ -60,6 +74,7 @@ export class CodexDriver implements AgentDriver {
     this.extraArgs = options.extraArgs ?? [];
     this.transport = options.transport ?? "auto";
     this.reuseWarmThreads = options.reuseWarmThreads ?? true;
+    this.effortByRole = { ...DEFAULT_EFFORT_BY_ROLE, ...options.effortByRole };
     this.appServerClient = options.appServerClient;
   }
 
@@ -137,6 +152,7 @@ export class CodexDriver implements AgentDriver {
         try {
           for await (const evt of client.runTurn(input, {
             defaultModel: this.defaultModel,
+            defaultEffort: this.effortByRole[input.role],
             reuseWarmThread: this.reuseWarmThreads,
           })) {
             yield evt;

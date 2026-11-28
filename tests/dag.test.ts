@@ -403,3 +403,104 @@ test("Task DAG isolates upstream failure (blocking dependents while letting inde
     rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("DAG self-healing: guards lazy worktree on direct dispatch, deduplicates annotations, and integrates rescued child to unblock downstream", async () => {
+  const repoDir = createTempGitRepo();
+  const dataDir = join(repoDir, ".kovra");
+  let allowNodeA = false;
+  let downstreamSawAFixed = false;
+  let directDispatchWorktree = "";
+
+  try {
+    const worker = new MockDriver({
+      id: "codex",
+      costTier: 2,
+      qualityTier: 3,
+      strengths: ["implement", "fix"],
+      handler: async function* (input) {
+        yield { type: "session_started", externalSessionId: `heal-${input.runId}` };
+        if (input.prompt.includes("Node B depends on A")) {
+          downstreamSawAFixed = existsSync(join(input.worktreePath, "a_fixed.mjs"));
+          writeFileSync(join(input.worktreePath, "b_out.mjs"), `export const B = true;\n`, "utf8");
+          yield { type: "completed", summary: "Node B finished using a_fixed.mjs" };
+        } else if (input.prompt.includes("Node C direct dispatch")) {
+          directDispatchWorktree = input.worktreePath;
+          assert.ok(input.worktreePath.length > 0, "Direct dispatch on BLOCKED child must auto-provision worktree");
+          writeFileSync(join(input.worktreePath, "c_direct.mjs"), `export const C = true;\n`, "utf8");
+          yield { type: "completed", summary: "Node C finished after lazy worktree provisioning" };
+        } else if (input.prompt.includes("Node A flaky")) {
+          if (!allowNodeA) {
+            yield { type: "error", message: "transient failure on A", fatal: true };
+            return;
+          }
+          writeFileSync(join(input.worktreePath, "a_fixed.mjs"), `export const A = 42;\n`, "utf8");
+          const msg =
+            "Fixed Node A. [KOVRA_DECISION: Export A=42 as ESM] [KOVRA_DEAD_END: Sync init | timed out]";
+          // Emit identical annotations in BOTH message and completed events to verify dedup
+          yield { type: "message", text: msg };
+          yield { type: "completed", summary: msg };
+        }
+      },
+    });
+
+    const runtime = createKovraRuntime({ repoPath: repoDir, dataDir, drivers: [worker] });
+    try {
+      const dag = await runtime.orchestrator.createTaskDag({
+        repoPath: repoDir,
+        goal: "Test DAG self-healing and lazy worktree guard",
+        maxParallel: 2,
+        nodes: [
+          { key: "a", goal: "Node A flaky" },
+          { key: "b", goal: "Node B depends on A", dependsOn: ["a"] },
+          { key: "c", goal: "Node C direct dispatch", dependsOn: ["a"] },
+        ],
+      });
+
+      const nodeA = dag.children.find((c) => c.dagKey === "a")!;
+      const nodeC = dag.children.find((c) => c.dagKey === "c")!;
+      assert.equal(nodeC.status, "BLOCKED");
+      assert.equal(nodeC.worktreePath, "");
+
+      // 1. Initial DAG run fails on Node A, leaving B and C BLOCKED
+      const firstRun = await runtime.orchestrator.runTaskDag(dag.parentTask.id);
+      assert.equal(firstRun.ok, false);
+      assert.equal(firstRun.failedTaskIds.includes(nodeA.id), true);
+
+      // 2. Direct dispatch on a BLOCKED child with empty worktreePath must auto-provision its worktree!
+      const directC = await runtime.orchestrator.dispatch(nodeC.id, {
+        driverId: "codex",
+        instruction: "Run C directly",
+      });
+      assert.equal(directC.status, "READY_FOR_HUMAN");
+      assert.ok(directDispatchWorktree.length > 0);
+      assert.equal(existsSync(join(directDispatchWorktree, "c_direct.mjs")), true);
+
+      // 3. Rescue Node A via handoffTask -> verify [KOVRA_DECISION] & [KOVRA_DEAD_END] are deduplicated
+      allowNodeA = true;
+      const { task: rescuedA } = await runtime.orchestrator.handoffTask(nodeA.id, {
+        toDriver: "codex",
+        reason: "retry flaky node A",
+      });
+      assert.equal(rescuedA.status, "READY_FOR_HUMAN");
+      assert.equal(rescuedA.decisions.length, 1, "Duplicate [KOVRA_DECISION] across message+completed must be deduped");
+      assert.equal(rescuedA.deadEnds.length, 1, "Duplicate [KOVRA_DEAD_END] across message+completed must be deduped");
+
+      // 4. Auto-integrate rescued children back into parent branch & resume DAG to unblock Node B
+      const intA = await runtime.orchestrator.dag.integrateRescuedChild(nodeA.id);
+      assert.equal(intA.integrated, true);
+      assert.equal(intA.shouldResumeDag, true);
+      const intC = await runtime.orchestrator.dag.integrateRescuedChild(nodeC.id);
+      assert.equal(intC.integrated, true);
+
+      const resumed = await runtime.orchestrator.runTaskDag(dag.parentTask.id);
+      assert.equal(resumed.ok, true);
+      assert.equal(resumed.integratedCount, 3);
+      assert.equal(downstreamSawAFixed, true, "Node B must branch from updated parent HEAD containing a_fixed.mjs");
+      assert.equal(resumed.parentTask.status, "READY_FOR_HUMAN");
+    } finally {
+      runtime.close();
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});

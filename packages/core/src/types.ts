@@ -278,6 +278,7 @@ export interface WorkerRunInput {
   role: AgentRole;
   permissionMode: PermissionMode;
   model?: string;
+  reasoningEffort?: string;
   maxBudgetUsd?: number;
   signal: AbortSignal;
 }

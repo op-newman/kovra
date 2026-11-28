@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import {
   KovraDagScheduler,
   type CreateTaskDagInput,
@@ -296,7 +297,7 @@ export class KovraOrchestrator {
   }
 
   async runTask(taskId: string, options: RunTaskOptions = {}): Promise<TaskLedger> {
-    let task = this.requireTask(taskId);
+    let task = await this.ensureTaskWorktree(taskId);
     const role: AgentRole = options.role ?? "implement";
     const maxFailovers = task.routingPolicy.maxFailovers ?? 3;
     const excludedDrivers = new Set<string>(options.excludeDrivers ?? []);
@@ -390,6 +391,10 @@ export class KovraOrchestrator {
       });
 
       if (outcome.kind === "completed") {
+        // A clean completion proves this driver is healthy again; clear any stale cooldown
+        // so resumed DAG downstream nodes don't stall on an outdated error/rate-limit cooldown.
+        this.ledger.clearDriverCooldown(driver.profile.id);
+
         let verification: VerificationResult | undefined;
         if (
           !options.skipAutoVerify &&
@@ -722,7 +727,7 @@ export class KovraOrchestrator {
     pack: HandoffPack;
     task: TaskLedger;
   }> {
-    const task = this.requireTask(taskId);
+    const task = await this.ensureTaskWorktree(taskId);
 
     const active = this.activeAbortControllers.get(taskId);
     const fromDriver = active?.driver.profile.id ?? task.activeDriverId ?? task.runs.at(-1)?.driverId ?? "human";
@@ -771,7 +776,7 @@ export class KovraOrchestrator {
    * Primitive 1: dispatch — assign a worker (with automatic Watchdog failover) for a focused instruction.
    */
   async dispatch(taskId: string, options: DispatchOptions = {}): Promise<TaskLedger> {
-    const task = this.requireTask(taskId);
+    const task = await this.ensureTaskWorktree(taskId);
     const hasPriorContext = task.runs.length > 0 || task.consultations.length > 0 || task.escalations.length > 0;
     let handoffPack: HandoffPack | undefined;
 
@@ -1554,9 +1559,16 @@ export class KovraOrchestrator {
   }
 
   private extractStructuredAnnotations(taskId: string, run: RunRecord, text: string): void {
+    const current = this.requireTask(taskId);
+    const existingDecisions = new Set(current.decisions.map((d) => d.summary.trim()));
+    const existingDeadEnds = new Set(
+      current.deadEnds.map((d) => `${d.approach.trim()}|${d.reason.trim()}`),
+    );
+
     for (const match of text.matchAll(DECISION_REGEX)) {
       const summary = match[1]?.trim();
-      if (summary) {
+      if (summary && !existingDecisions.has(summary)) {
+        existingDecisions.add(summary);
         this.ledger.addDecision({
           id: `dec_${randomUUID().slice(0, 8)}`,
           taskId,
@@ -1570,7 +1582,9 @@ export class KovraOrchestrator {
     for (const match of text.matchAll(DEAD_END_REGEX)) {
       const approach = match[1]?.trim();
       const reason = match[2]?.trim();
-      if (approach && reason) {
+      const key = approach && reason ? `${approach}|${reason}` : "";
+      if (approach && reason && !existingDeadEnds.has(key)) {
+        existingDeadEnds.add(key);
         this.ledger.addDeadEnd({
           id: `de_${randomUUID().slice(0, 8)}`,
           taskId,
@@ -1582,6 +1596,26 @@ export class KovraOrchestrator {
         });
       }
     }
+  }
+
+  /**
+   * Ensures a task has an actual isolated worktree on disk before running, handing off, or verifying.
+   * Crucially guards lazily-provisioned DAG child nodes (`worktreePath === ""`) when invoked directly
+   * outside the DAG scheduler, branching cleanly from the parent integration branch HEAD.
+   */
+  async ensureTaskWorktree(taskId: string): Promise<TaskLedger> {
+    const task = this.requireTask(taskId);
+    if (task.worktreePath && existsSync(task.worktreePath)) {
+      return task;
+    }
+    const parent = task.parentTaskId ? this.ledger.getTask(task.parentTaskId) : undefined;
+    const baseBranch = parent?.branchName || undefined;
+    const wt = await this.workspace.prepareWorktree(task.repoPath, task.id, baseBranch);
+    this.ledger.updateTaskState(task.id, {
+      worktreePath: wt.worktreePath,
+      branchName: wt.branchName,
+    });
+    return this.requireTask(task.id);
   }
 
   private transitionTaskStatus(

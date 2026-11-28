@@ -8,6 +8,7 @@ import { test } from "node:test";
 import {
   HookBlockedError,
   KovraHookRegistry,
+  KovraSuperBrain,
   loadWorkspaceHooks,
 } from "../packages/core/src/index.ts";
 import {
@@ -102,6 +103,7 @@ rl.on("line", (line) => {
     const threadId = msg.params.threadId;
     const turnId = "turn_" + turnSeq;
     const promptText = msg.params.input?.[0]?.text || "";
+    const effortVal = msg.params.effort === undefined || msg.params.effort === null ? "null" : String(msg.params.effort);
     const cwd = msg.params.cwd || threadCwds.get(threadId);
     send({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: turnId, status: "inProgress", items: [], error: null } } });
     send({ jsonrpc: "2.0", method: "turn/started", params: { threadId, turn: { id: turnId, status: "inProgress" } } });
@@ -157,7 +159,7 @@ rl.on("line", (line) => {
         params: {
           threadId,
           turnId,
-          item: { type: "agentMessage", id: "m1", text: "Done on " + threadId + " (threadsCreated=" + threadSeq + ", approved=" + accepted + ")" },
+          item: { type: "agentMessage", id: "m1", text: "Done on " + threadId + " (threadsCreated=" + threadSeq + ", approved=" + accepted + ", effort=" + effortVal + ")" },
         },
       });
       send({
@@ -214,16 +216,18 @@ rl.on("line", (line) => {
       assert.equal(res1.status, "READY_FOR_HUMAN");
       assert.equal(res2.status, "READY_FOR_HUMAN");
       assert.match(res1.runs[0].summary ?? "", /approved=true/);
+      assert.match(res1.runs[0].summary ?? "", /effort=null/, "implement role keeps default full reasoning effort");
       assert.equal(res1.runs[0].usage.inputTokens, 120);
       assert.equal(res1.runs[0].usage.outputTokens, 45);
 
       const cachedThread1 = appClient.getCachedThreadId(task1.id);
       assert.ok(cachedThread1);
 
-      // 2. Follow-up dispatch on Task 1 MUST reuse the warm thread (no new thread/start)!
+      // 2. Follow-up dispatch on Task 1 with role=research MUST reuse warm thread AND pass effort="low"!
       const res1Followup = await runtime.orchestrator.dispatch(task1.id, {
         driverId: "codex",
-        instruction: "Second warm turn on same thread",
+        role: "research",
+        instruction: "Second warm turn on same thread (research)",
       });
       assert.equal(res1Followup.status, "READY_FOR_HUMAN");
       assert.equal(appClient.getCachedThreadId(task1.id), cachedThread1);
@@ -231,6 +235,23 @@ rl.on("line", (line) => {
         res1Followup.runs[1].summary ?? "",
         /threadsCreated=2/,
         "Follow-up turn on Task 1 should reuse warm thread without incrementing threadSeq",
+      );
+      assert.match(
+        res1Followup.runs[1].summary ?? "",
+        /effort=low/,
+        "research role must pass role-tiered effort='low' in turn/start",
+      );
+
+      // 2b. Role=review passes effort="medium"
+      const res2Review = await runtime.orchestrator.dispatch(task2.id, {
+        driverId: "codex",
+        role: "review",
+        instruction: "Review diff quickly",
+      });
+      assert.match(
+        res2Review.runs[1].summary ?? "",
+        /effort=medium/,
+        "review role must pass role-tiered effort='medium' in turn/start",
       );
 
       // 3. Interrupting a hanging turn on Task 3 cancels only that turn while keeping app-server alive!
@@ -453,6 +474,136 @@ test("KovraMcpServer exposes tools and resources over JSON-RPC stdio and drives 
       assert.equal(mergePayload.result.ok, true);
       assert.equal(existsSync(join(repoDir, "mcp_a.mjs")), true);
       assert.equal(existsSync(join(repoDir, "mcp_b.mjs")), true);
+    } finally {
+      runtime.close();
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("Super Brain executes parallel read-only tool calls concurrently and supports non-blocking async consult_peer", async () => {
+  const repoDir = createTempGitRepo();
+  const dataDir = join(repoDir, ".kovra");
+
+  try {
+    let consultFinished = false;
+    const worker = new MockDriver({
+      id: "codex",
+      costTier: 2,
+      qualityTier: 3,
+      strengths: ["implement", "review"],
+      handler: async function* (input) {
+        yield { type: "session_started" };
+        if (input.role === "review") {
+          await new Promise((r) => setTimeout(r, 150));
+          consultFinished = true;
+          yield { type: "completed", summary: "Peer review looks solid: zero regressions." };
+          return;
+        }
+        yield { type: "completed", summary: "ok" };
+      },
+    });
+
+    const runtime = createKovraRuntime({ repoPath: repoDir, dataDir, drivers: [worker] });
+    try {
+      const t1 = await runtime.orchestrator.createTask({ repoPath: repoDir, goal: "Inspect target 1" });
+      const t2 = await runtime.orchestrator.createTask({ repoPath: repoDir, goal: "Inspect target 2" });
+
+      // Instrument captureSnapshot to verify true Promise.all concurrency
+      const origCapture = runtime.workspace.captureSnapshot.bind(runtime.workspace);
+      let inFlight = 0;
+      let maxInFlight = 0;
+      runtime.workspace.captureSnapshot = async (wt, br) => {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          await new Promise((r) => setTimeout(r, 120));
+          return await origCapture(wt, br);
+        } finally {
+          inFlight -= 1;
+        }
+      };
+
+      let callStep = 0;
+      let sawAsyncConsultEvent = false;
+      const brain = new KovraSuperBrain({
+        orchestrator: runtime.orchestrator,
+        repoPath: repoDir,
+        config: {
+          enabled: true,
+          baseUrl: "http://mock.local/v1",
+          apiKey: "test-key",
+          model: "mock-brain",
+          eventBatchWindowMs: 50,
+        },
+        completer: async ({ messages }) => {
+          callStep += 1;
+          const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+          if (lastUser.includes("consult.completed")) {
+            sawAsyncConsultEvent = true;
+            return { message: { role: "assistant", content: "Received async consult result." } };
+          }
+          if (callStep === 1) {
+            return {
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  {
+                    id: "tc_1",
+                    type: "function",
+                    function: { name: "inspect_task", arguments: JSON.stringify({ taskId: t1.id }) },
+                  },
+                  {
+                    id: "tc_2",
+                    type: "function",
+                    function: { name: "inspect_task", arguments: JSON.stringify({ taskId: t2.id }) },
+                  },
+                ],
+              },
+            };
+          }
+          if (callStep === 2) {
+            return {
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: [
+                  {
+                    id: "tc_3",
+                    type: "function",
+                    function: {
+                      name: "consult_peer",
+                      arguments: JSON.stringify({ taskId: t1.id, question: "Quick audit?", async: true }),
+                    },
+                  },
+                ],
+              },
+            };
+          }
+          return { message: { role: "assistant", content: "Inspected both tasks and started async consultation." } };
+        },
+      });
+
+      const res = await brain.chat("Inspect both tasks and run async review");
+      assert.equal(maxInFlight, 2, "Multiple read-only inspect_task calls in one turn must run concurrently via Promise.all");
+      assert.equal(res.toolExecutions.length, 3);
+      assert.equal((res.toolExecutions[0].result as { id: string }).id, t1.id);
+      assert.equal((res.toolExecutions[1].result as { id: string }).id, t2.id);
+      assert.equal(
+        (res.toolExecutions[2].result as { consultStartedAsync?: boolean }).consultStartedAsync,
+        true,
+        "consult_peer with async=true must return immediately without blocking Brain turn",
+      );
+      assert.equal(consultFinished, false, "Brain turn must return before the 150ms async consultation completes");
+
+      // Wait for async consultation + 50ms event batch wakeup to deliver consult.completed to Brain
+      for (let i = 0; i < 30 && !sawAsyncConsultEvent; i += 1) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      assert.equal(consultFinished, true);
+      assert.equal(sawAsyncConsultEvent, true, "Async consult_peer must wake Brain via consult.completed event");
     } finally {
       runtime.close();
     }

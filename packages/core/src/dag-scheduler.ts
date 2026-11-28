@@ -141,9 +141,56 @@ export class KovraDagScheduler {
   private readonly orchestrator: KovraOrchestrator;
   private readonly integrationQueues = new Map<string, Promise<void>>();
   private readonly activeDagRuns = new Map<string, Promise<DagExecutionResult>>();
+  private readonly pumpWakeups = new Map<string, () => void>();
 
   constructor(orchestrator: KovraOrchestrator) {
     this.orchestrator = orchestrator;
+  }
+
+  isDagActive(parentTaskId: string): boolean {
+    return this.activeDagRuns.has(parentTaskId);
+  }
+
+  /**
+   * Integrates a DAG child task that was rescued outside the DAG loop (e.g. via Brain `handoff_task`
+   * or `dispatch_worker`) back into its parent integration branch, then wakes up the active DAG pump
+   * (or signals caller to resume the DAG if it had previously settled).
+   */
+  async integrateRescuedChild(childTaskId: string): Promise<{
+    integrated: boolean;
+    parentTaskId?: string;
+    shouldResumeDag: boolean;
+  }> {
+    const child = this.orchestrator.ledger.getTask(childTaskId);
+    if (!child || !child.parentTaskId) {
+      return { integrated: false, shouldResumeDag: false };
+    }
+    if (isChildIntegrated(child)) {
+      return {
+        integrated: true,
+        parentTaskId: child.parentTaskId,
+        shouldResumeDag: !this.activeDagRuns.has(child.parentTaskId),
+      };
+    }
+    if (child.status !== "READY_FOR_HUMAN") {
+      return { integrated: false, parentTaskId: child.parentTaskId, shouldResumeDag: false };
+    }
+
+    const parentTaskId = child.parentTaskId;
+    await this.enqueueParentIntegration(parentTaskId, () =>
+      this.integrateChildIntoParent(parentTaskId, childTaskId),
+    );
+
+    const updatedChild = this.orchestrator.ledger.getTask(childTaskId);
+    const integrated = Boolean(updatedChild && isChildIntegrated(updatedChild));
+    if (integrated) {
+      this.pumpWakeups.get(parentTaskId)?.();
+    }
+    return {
+      integrated,
+      parentTaskId,
+      shouldResumeDag: integrated && !this.activeDagRuns.has(parentTaskId),
+    };
   }
 
   async createDag(input: CreateTaskDagInput): Promise<DagSnapshot> {
@@ -345,11 +392,21 @@ export class KovraDagScheduler {
       }
     };
 
-    // Event-driven pump: keep launching newly unblocked nodes as inflight nodes settle.
-    while (true) {
-      launchReadyNodes();
-      if (inflight.size === 0) break;
-      await Promise.race([...inflight]);
+    // Event-driven pump: keep launching newly unblocked nodes as inflight nodes settle
+    // or when an externally-rescued child integrates and signals `pumpWakeups`.
+    try {
+      while (true) {
+        launchReadyNodes();
+        if (inflight.size === 0) break;
+        let wakeResolve: (() => void) | undefined;
+        const wakePromise = new Promise<void>((resolve) => {
+          wakeResolve = resolve;
+        });
+        this.pumpWakeups.set(parentTaskId, () => wakeResolve?.());
+        await Promise.race([...inflight, wakePromise]);
+      }
+    } finally {
+      this.pumpWakeups.delete(parentTaskId);
     }
 
     // Drain any trailing integration operations just in case.

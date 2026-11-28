@@ -161,13 +161,14 @@ const BRAIN_TOOLS: OpenAiToolDefinition[] = [
     function: {
       name: "consult_peer",
       description:
-        "Lightweight read-only consultation with a heterogeneous peer agent on an existing task and its live git diff (does not modify files). Great for second opinions, code review, or spotting edge cases.",
+        "Lightweight read-only consultation with a heterogeneous peer agent on an existing task and its live git diff (does not modify files). Pass async=true for deeper reviews so the Brain stays non-blocking and wakes up automatically when consultation completes.",
       parameters: {
         type: "object",
         properties: {
           taskId: { type: "string" },
           question: { type: "string", description: "Specific technical question or review request." },
           driverId: { type: "string", description: "Optional peer driver id; defaults to a different driver from the last author." },
+          async: { type: "boolean", description: "Run consultation asynchronously in background (recommended for reviews to avoid blocking user chat)." },
         },
         required: ["taskId", "question"],
       },
@@ -517,8 +518,22 @@ export class KovraSuperBrain {
 
         messages.push(assistantMsg);
 
-        for (const tc of toolCalls) {
-          const execResult = await this.executeToolCall(tc);
+        // Execute parallelizable read-only tool calls concurrently (`Promise.all`) while keeping
+        // mutating calls strictly ordered and preserving exact tool_call_id response order.
+        const READ_ONLY_TOOLS = new Set(["inspect_task", "get_run_output", "get_run_diff"]);
+        const allReadOnly = toolCalls.length > 1 && toolCalls.every((tc) => READ_ONLY_TOOLS.has(tc.function.name));
+        const execResults = allReadOnly
+          ? await Promise.all(toolCalls.map((tc) => this.executeToolCall(tc)))
+          : [];
+        if (!allReadOnly) {
+          for (const tc of toolCalls) {
+            execResults.push(await this.executeToolCall(tc));
+          }
+        }
+
+        for (let i = 0; i < toolCalls.length; i += 1) {
+          const tc = toolCalls[i];
+          const execResult = execResults[i];
           toolExecutions.push(execResult);
 
           this.orchestrator.bus.emit({
@@ -730,6 +745,25 @@ export class KovraSuperBrain {
         const taskId = String(args.taskId ?? "");
         const question = String(args.question ?? "");
         const driverId = typeof args.driverId === "string" && args.driverId ? args.driverId : undefined;
+        if (args.async === true) {
+          void this.orchestrator
+            .consult(taskId, { driverId, question, includeDiff: true })
+            .then((record) => {
+              this.enqueueExternalEvent(
+                "consult.completed",
+                `Peer consultation on ${taskId} by ${record.driverId} finished: "${record.answer.slice(0, 600)}"`,
+                taskId,
+              );
+            })
+            .catch((err) => {
+              this.enqueueExternalEvent(
+                "consult.failed",
+                `Peer consultation on ${taskId} failed: ${err instanceof Error ? err.message : String(err)}`,
+                taskId,
+              );
+            });
+          return { tool: name, args, ok: true, result: { taskId, consultStartedAsync: true, driverId: driverId ?? "auto" } };
+        }
         const record = await this.orchestrator.consult(taskId, {
           driverId,
           question,
@@ -942,10 +976,25 @@ export class KovraSuperBrain {
         });
 
     void promise
-      .then((finished) => {
+      .then(async (finished) => {
         this.activeWorkers.delete(task.id);
         if (finished.status === "CANCELLED") {
           return;
+        }
+        // Self-healing DAG loop: if a rescued DAG child finishes cleanly, auto-integrate it
+        // into its parent branch and resume any blocked downstream DAG nodes!
+        if (finished.parentTaskId && finished.status === "READY_FOR_HUMAN" && !finished.integratedAt) {
+          const heal = await this.orchestrator.dag.integrateRescuedChild(finished.id);
+          if (heal.shouldResumeDag && heal.parentTaskId) {
+            const parent = this.orchestrator.ledger.getTask(heal.parentTaskId);
+            if (parent) {
+              this.launchAsyncDag(parent);
+              return;
+            }
+          }
+          if (heal.integrated && heal.parentTaskId && this.orchestrator.dag.isDagActive(heal.parentTaskId)) {
+            return;
+          }
         }
         const lastRun = finished.runs.at(-1);
         this.enqueueExternalEvent(
@@ -1020,8 +1069,21 @@ export class KovraSuperBrain {
         nextStepInstruction: opts.nextStepInstruction,
         resumeImmediately: true,
       })
-      .then(({ pack, task: finished }) => {
+      .then(async ({ pack, task: finished }) => {
         this.activeWorkers.delete(task.id);
+        if (finished.parentTaskId && finished.status === "READY_FOR_HUMAN" && !finished.integratedAt) {
+          const heal = await this.orchestrator.dag.integrateRescuedChild(finished.id);
+          if (heal.shouldResumeDag && heal.parentTaskId) {
+            const parent = this.orchestrator.ledger.getTask(heal.parentTaskId);
+            if (parent) {
+              this.launchAsyncDag(parent);
+              return;
+            }
+          }
+          if (heal.integrated && heal.parentTaskId && this.orchestrator.dag.isDagActive(heal.parentTaskId)) {
+            return;
+          }
+        }
         this.enqueueExternalEvent(
           "handoff.completed",
           `Task ${finished.id} handoff ${pack.id} (${pack.fromDriver} -> ${finished.runs.at(-1)?.driverId ?? "?"}) completed with status=${finished.status}`,
@@ -1165,9 +1227,11 @@ export class KovraSuperBrain {
 
 ## Core Operating Principles
 1. **You orchestrate; Workers execute.** Never try to manually write big code blocks in chat when a repository edit is requested—dispatch isolated background Workers (\`create_and_dispatch_task\` / \`dispatch_worker\`) for focused tasks, or \`create_task_dag\` when a complex multi-module feature benefits from parallel subtasks with dependency unlocking and automatic branch integration.
-2. **Exploit heterogeneous strengths & automatic failover.** Watchdog automatically handles 429/quota exhaustion via handoff, and you can proactively \`handoff_task\` or \`consult_peer\` across different engines (e.g. Codex implements, Claude reviews diff, or vice versa).
-3. **Protect human attention.** Solve routine issues autonomously via dispatch/consult/verify. Only call \`escalate_to_human\` for genuine ambiguity, high-risk actions, or model disagreements.
-4. **Respond concisely in the user's language (default Chinese when the user speaks Chinese).** Report what you dispatched, what finished, and what (if anything) needs human approval.
+2. **Write crisp Spawn-Prompt Contracts (Anthropic + Codex Multi-Agent V2 best practice).** For every worker or DAG node, keep \`goal\` tight and structured (3–6 concise sentences): (a) **Objective** (what to deliver), (b) **Exclusive Scope & Out-of-Scope** (exact files/modules owned so parallel nodes never collide), and (c) **Output Format & Budget** (concise deliverables; for \`research\` tasks set pragmatic depth/length budgets rather than exhaustive 50-page reports unless explicitly requested). Do NOT copy-paste generic repository boilerplate, worktree safety disclaimers, or credential warnings into every node—Kovra's runtime and Repo Memory inject those automatically.
+3. **Stay fast & non-blocking.** Batch independent read-only inspections (\`inspect_task\`, \`get_run_output\`) in one turn (they execute concurrently). For deeper \`consult_peer\` reviews, prefer \`async: true\` so user chat never stalls for minutes.
+4. **Exploit heterogeneous strengths & automatic failover.** Watchdog automatically handles 429/quota exhaustion and loops via handoff, and rescued DAG child tasks automatically re-integrate into their parent DAG.
+5. **Protect human attention.** Solve routine issues autonomously via dispatch/consult/verify. Only call \`escalate_to_human\` for genuine ambiguity, high-risk actions, or model disagreements.
+6. **Respond concisely in the user's language (default Chinese when the user speaks Chinese).** Report what you dispatched, what finished, and what (if anything) needs human approval.
 
 ## Current Global World State
 Repository: \`${this.repoPath}\`
