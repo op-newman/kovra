@@ -206,15 +206,87 @@ function extractReferencedTaskIds(msg) {
   const ids = new Set();
   if (Array.isArray(msg.toolCalls)) {
     for (const tc of msg.toolCalls) {
-      const id = tc?.result?.taskId || tc?.args?.taskId;
+      const id = tc?.result?.parentTaskId || tc?.result?.taskId || tc?.args?.taskId;
       if (typeof id === "string" && state.tasksById[id]) ids.add(id);
     }
   }
   return [...ids];
 }
 
+function getDagChildren(parentTaskId) {
+  return state.tasks
+    .filter((t) => t.parentTaskId === parentTaskId)
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+}
+
+function renderDagProgressBlock(parentTask) {
+  const children = getDagChildren(parentTask.id);
+  if (children.length === 0) return "";
+
+  const integrated = children.filter((c) => c.status === "DONE" && c.integratedAt).length;
+  const pct = Math.round((integrated / children.length) * 100);
+  const runningChildren = children.filter(isTaskActive);
+
+  const pillsHtml = children
+    .map((c) => {
+      const cls = isTaskActive(c)
+        ? "is-running"
+        : c.status === "DONE"
+          ? "is-done"
+          : c.status === "FAILED" || c.status === "CANCELLED"
+            ? "is-failed"
+            : c.status === "BLOCKED"
+              ? "is-blocked"
+              : "";
+      const icon = isTaskActive(c)
+        ? "⚡"
+        : c.status === "DONE"
+          ? "✓"
+          : c.status === "FAILED"
+            ? "✕"
+            : c.status === "BLOCKED"
+              ? "⏳"
+              : "○";
+      const label = c.dagKey || c.id;
+      const deps = (c.dependsOn || [])
+        .map((id) => state.tasksById[id]?.dagKey || id)
+        .filter(Boolean);
+      const depTitle = deps.length > 0 ? `依赖: ${deps.join(", ")} · ` : "";
+      return `<button type="button" class="dag-node-pill ${cls}" title="${esc(depTitle + c.goal)}" onclick="window.openAgentDetail('${esc(c.id)}','session')">
+        <span>${icon}</span>
+        <span>${esc(label)}</span>
+        <span class="muted">${esc(statusLabel(c.status))}</span>
+      </button>`;
+    })
+    .join("");
+
+  const liveTickersHtml =
+    runningChildren.length > 0
+      ? `<div class="dag-live-tickers">${runningChildren
+          .map((c) => {
+            const label = c.dagKey || c.id;
+            const drv = c.activeDriverId || c.runs?.at(-1)?.driverId || "codex";
+            const text = state.liveTickerByTask[c.id] || `⚡ [${drv}] 正在执行子任务 ${label}...`;
+            return `<div class="dag-child-ticker" id="ticker-${esc(c.id)}" title="${esc(c.goal)}"><strong>${esc(label)}</strong> · ${esc(text)}</div>`;
+          })
+          .join("")}</div>`
+      : "";
+
+  return `<div class="dag-box">
+    <div class="dag-head">
+      <span><strong>DAG 流水线</strong> · 已合流 ${integrated}/${children.length}（并行上限 ${parentTask.maxParallel || 2}）</span>
+      <span>${pct}%</span>
+    </div>
+    <div class="dag-bar-track"><div class="dag-bar-fill" style="width:${pct}%"></div></div>
+    <div class="dag-nodes">${pillsHtml}</div>
+    ${liveTickersHtml}
+  </div>`;
+}
+
 function renderFocusTaskCard(task, opts = {}) {
   const active = isTaskActive(task);
+  const children = getDagChildren(task.id);
+  const isDagParent = children.length > 0;
   const openEsc = (task.escalations || []).find((e) => e.status === "OPEN");
   const canMerge =
     task.status === "READY_FOR_HUMAN" && task.branchName && task.branchName.startsWith("kovra/");
@@ -229,16 +301,21 @@ function renderFocusTaskCard(task, opts = {}) {
           : "";
 
   const lastRun = task.runs?.at(-1);
-  const driverName = task.activeDriverId || lastRun?.driverId || "worker";
-  const roleName = lastRun?.role || "";
+  const driverName = isDagParent
+    ? `DAG · ${children.length} 节点`
+    : task.activeDriverId || lastRun?.driverId || "worker";
+  const roleName = isDagParent ? "" : lastRun?.role || "";
   const durStr = lastRun ? fmtDuration(lastRun.startedAt, lastRun.endedAt) : "";
   const agentBadge = `<span class="agent-badge-mini">${esc(driverName)}${roleName ? ` · ${esc(roleName)}` : ""}${durStr ? ` · ${durStr}` : ""}</span>`;
 
-  const ticker = active
-    ? `<div class="focus-ticker" id="ticker-${esc(task.id)}">${esc(
-        state.liveTickerByTask[task.id] || `⚡ [${driverName}] 正在后台执行...`,
-      )}</div>`
-    : "";
+  const ticker =
+    active && !isDagParent
+      ? `<div class="focus-ticker" id="ticker-${esc(task.id)}">${esc(
+          state.liveTickerByTask[task.id] || `⚡ [${driverName}] 正在后台执行...`,
+        )}</div>`
+      : "";
+
+  const dagBlock = isDagParent ? renderDagProgressBlock(task) : "";
 
   const escBlock = openEsc
     ? `<div class="esc-prompt">
@@ -275,6 +352,7 @@ function renderFocusTaskCard(task, opts = {}) {
       </div>
     </div>
     ${ticker}
+    ${dagBlock}
     ${escBlock}
   </div>`;
 }
@@ -370,9 +448,17 @@ function renderConversation(forceScroll) {
 }
 
 function renderAttentionStrip() {
-  const needsAttention = state.tasks.filter(
-    (t) => isTaskActive(t) || t.status === "WAITING_APPROVAL",
+  // Collapse active DAG children into their active DAG parent card so the bottom strip stays ultra clean.
+  const activeParentIds = new Set(
+    state.tasks
+      .filter((t) => (isTaskActive(t) || t.status === "WAITING_APPROVAL") && getDagChildren(t.id).length > 0)
+      .map((t) => t.id),
   );
+  const needsAttention = state.tasks.filter((t) => {
+    if (!(isTaskActive(t) || t.status === "WAITING_APPROVAL")) return false;
+    if (t.parentTaskId && activeParentIds.has(t.parentTaskId)) return false;
+    return true;
+  });
   if (needsAttention.length === 0) {
     els.attentionStrip.classList.add("hidden");
     els.attentionStrip.innerHTML = "";
@@ -471,12 +557,28 @@ function renderAgentInspector() {
   const canClean = !active && task.branchName?.startsWith("kovra/");
 
   // 1. Agent Overview Header Card
+  const dagChildren = getDagChildren(task.id);
+  const parentLink = task.parentTaskId
+    ? `<button type="button" class="btn-subtle" onclick="window.openAgentDetail('${esc(task.parentTaskId)}','session')">← 父 DAG (${esc(task.parentTaskId)})</button>`
+    : "";
+  const cpControls =
+    activeRun?.checkpointRef && !active
+      ? `<div class="checkpoint-bar">
+          <span>隐形快照: <code>${esc(activeRun.checkpointRef.split("/").at(-1) || "")}</code></span>
+          <div style="display:flex;gap:6px">
+            <button type="button" class="btn-xs" onclick="window.viewRunDiff('${esc(task.id)}','${esc(activeRun.id)}')">查看单棒 Diff</button>
+            <button type="button" class="btn-xs" onclick="window.rollbackRun('${esc(task.id)}','${esc(activeRun.id)}')">↺ 回滚到此棒</button>
+          </div>
+        </div>`
+      : "";
+
   els.agentSummaryCard.innerHTML = `
     <div class="focus-card-row">
       <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
         <span class="status-tag ${statusTagClass(task.status)}">${statusLabel(task.status)}</span>
-        <strong style="font-family:var(--mono);font-size:12.5px">${esc(task.id)}</strong>
+        <strong style="font-family:var(--mono);font-size:12.5px">${esc(task.dagKey ? `${task.dagKey} · ${task.id}` : task.id)}</strong>
         ${activeRun ? `<span class="agent-badge-mini">${esc(activeRun.driverId)} · ${esc(activeRun.role)}</span>` : ""}
+        ${parentLink}
       </div>
       <div style="display:flex;gap:5px;flex-wrap:wrap">
         ${active ? `<button type="button" class="btn-xs btn-danger" onclick="window.cancelTask('${esc(task.id)}')">■ 停止</button>` : ""}
@@ -488,12 +590,15 @@ function renderAgentInspector() {
     </div>
     <div style="font-size:13px;line-height:1.45">${esc(task.goal)}</div>
     <div class="agent-metrics">
-      <span>分支: ${esc(task.branchName)}</span>
+      <span>分支: ${esc(task.branchName || "(延迟创建)")}</span>
       <span>执行次数: ${runs.length}</span>
       <span>接力: ${(task.handoffHistory || []).length}</span>
+      ${task.integrationCommit ? `<span>已合流: ${esc(task.integrationCommit)}</span>` : ""}
       ${activeRun ? `<span>耗时: ${fmtDuration(activeRun.startedAt, activeRun.endedAt)}</span>` : ""}
       ${activeRun?.usage ? `<span>Tokens: ${fmtTokens(activeRun.usage.inputTokens)} in / ${fmtTokens(activeRun.usage.outputTokens)} out</span>` : ""}
     </div>
+    ${dagChildren.length > 0 ? renderDagProgressBlock(task) : ""}
+    ${cpControls}
   `;
 
   // 2. Per-Run Switcher (switch cleanly across handoff chain, e.g. claude-code -> codex!)
@@ -803,19 +908,40 @@ function renderDrawerTasks() {
     return;
   }
 
-  els.drawerTaskList.innerHTML = state.tasks
+  // Group DAG children immediately beneath their parent task for clean visual hierarchy.
+  const ordered = [];
+  const emitted = new Set();
+  for (const t of state.tasks) {
+    if (t.parentTaskId && state.tasksById[t.parentTaskId]) continue;
+    if (emitted.has(t.id)) continue;
+    ordered.push(t);
+    emitted.add(t.id);
+    for (const c of getDagChildren(t.id)) {
+      if (!emitted.has(c.id)) {
+        ordered.push(c);
+        emitted.add(c.id);
+      }
+    }
+  }
+  for (const t of state.tasks) {
+    if (!emitted.has(t.id)) ordered.push(t);
+  }
+
+  els.drawerTaskList.innerHTML = ordered
     .map((t) => {
       const active = isTaskActive(t);
-      const canMerge = t.status === "READY_FOR_HUMAN" && t.branchName?.startsWith("kovra/");
+      const isChild = Boolean(t.parentTaskId);
+      const canMerge = !isChild && t.status === "READY_FOR_HUMAN" && t.branchName?.startsWith("kovra/");
       const canClean = !active && t.branchName?.startsWith("kovra/");
-      const runChain = (t.runs || []).map((r) => `${r.driverId}:${statusLabel(r.status)}`).join(" → ") || "待运行";
-      return `<div class="drawer-task-row">
+      const runChain = (t.runs || []).map((r) => `${r.driverId}:${statusLabel(r.status)}`).join(" → ") || (t.status === "BLOCKED" ? "等待上游依赖" : "待运行");
+      const titleTag = isChild ? `↳ ${t.dagKey || t.id}` : t.id;
+      return `<div class="drawer-task-row ${isChild ? "is-child" : ""}">
         <div class="focus-card-row">
-          <span class="drawer-task-meta">${esc(t.id)}</span>
+          <span class="drawer-task-meta">${esc(titleTag)}</span>
           <span class="status-tag ${statusTagClass(t.status)}">${statusLabel(t.status)}</span>
         </div>
         <div class="drawer-task-goal">${esc(t.goal)}</div>
-        <div class="drawer-task-meta">${esc(t.branchName)} · ${esc(runChain)}</div>
+        <div class="drawer-task-meta">${esc(t.branchName || "(延迟建 Worktree)")} · ${esc(runChain)}</div>
         <div class="drawer-task-actions">
           ${active ? `<button type="button" class="btn-xs btn-danger" onclick="window.cancelTask('${esc(t.id)}')">■ 停止</button>` : ""}
           <button type="button" class="btn-xs" onclick="window.openAgentDetail('${esc(t.id)}','session')">查看过程</button>
@@ -954,6 +1080,36 @@ window.triggerConsult = async (taskId) => {
 window.clearCooldown = async (driverId) => {
   await api(`/drivers/${encodeURIComponent(driverId)}/clear-cooldown`, { method: "POST" });
   await refreshAll();
+};
+
+window.viewRunDiff = async (taskId, runId) => {
+  try {
+    const res = await api(`/tasks/${encodeURIComponent(taskId)}/runs/${encodeURIComponent(runId)}/diff`);
+    state.selectedDiffSnapshot = {
+      changedFiles: res.diff?.changedFiles || [],
+      untrackedFiles: [],
+      diffExcerpt: res.diff?.diffExcerpt || res.diff?.error || "(本棒无改动)",
+    };
+    switchAgentSubtab("diff");
+    renderAgentInspector();
+  } catch (err) {
+    alert(`获取单棒 Diff 失败：${err.message}`);
+  }
+};
+
+window.rollbackRun = async (taskId, runId) => {
+  const reason = prompt(`确认将 ${taskId} 回滚到 ${runId} 结束时的隐形快照？\n可选填写回滚原因（将自动记入踩坑黑名单）：`, "");
+  if (reason === null) return;
+  try {
+    await api(`/tasks/${encodeURIComponent(taskId)}/rollback`, {
+      method: "POST",
+      body: JSON.stringify({ targetRunId: runId, mode: "after", reason: reason.trim() || undefined }),
+    });
+    await refreshAll();
+    await window.openAgentDetail(taskId, "session");
+  } catch (err) {
+    alert(`回滚失败：${err.message}`);
+  }
 };
 
 window.answerEscalation = async (taskId, escalationId, answer) => {
@@ -1233,6 +1389,10 @@ function connectSse() {
     "dag.failed",
     "run.started",
     "run.finished",
+    "checkpoint.captured",
+    "checkpoint.reverted",
+    "brain.compacted",
+    "hook.blocked",
     "handoff.triggered",
     "handoff.compiled",
     "consult.started",
@@ -1280,7 +1440,12 @@ function connectSse() {
       const summary = formatTicker(evt.driverId, innerType, inner);
       state.liveTickerByTask[taskId] = summary;
       document.querySelectorAll(`[id="ticker-${taskId}"]`).forEach((el) => {
-        el.textContent = summary;
+        const child = state.tasksById[taskId];
+        if (el.classList.contains("dag-child-ticker") && child?.dagKey) {
+          el.innerHTML = `<strong>${esc(child.dagKey)}</strong> · ${esc(summary)}`;
+        } else {
+          el.textContent = summary;
+        }
       });
 
       if (state.drawerOpen && state.drawerTab === "agent" && state.selectedTaskId === taskId) {
