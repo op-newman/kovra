@@ -4,6 +4,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  computeKovraMetrics,
   DagValidationError,
   HookBlockedError,
   loadWorkspaceHooks,
@@ -138,6 +139,11 @@ export class KovraDaemonServer {
           dataDir: this.runtime.config.dataDir,
           brain: this.runtime.brain.getConfigSummary(),
         });
+        return;
+      }
+
+      if (method === "GET" && path === "/metrics") {
+        sendJson(res, 200, computeKovraMetrics(this.runtime.ledger));
         return;
       }
 
