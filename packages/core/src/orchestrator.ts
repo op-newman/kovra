@@ -1188,13 +1188,23 @@ export class KovraOrchestrator {
       });
 
       const controller = new AbortController();
-      const timeoutMs = Math.max(60_000, this.config.watchdog.stallTimeoutMs);
-      const timer = setTimeout(() => {
+      const inactivityTimeoutMs = Math.max(60_000, this.config.watchdog.stallTimeoutMs);
+      const totalTimeoutMs = Math.max(300_000, inactivityTimeoutMs * 3);
+      let timedOut = false;
+      const triggerTimeout = (): void => {
+        timedOut = true;
         controller.abort();
         void driver.interrupt?.(runId);
-      }, timeoutMs);
+      };
+      let idleTimer = setTimeout(triggerTimeout, inactivityTimeoutMs);
+      const resetIdleTimer = (): void => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(triggerTimeout, inactivityTimeoutMs);
+      };
+      const hardTimer = setTimeout(triggerTimeout, totalTimeoutMs);
 
       let answer = "";
+      let sawCompleted = false;
       let quotaFailure: { message: string; retryAfterSec?: number } | undefined;
       let fatalError: string | undefined;
 
@@ -1210,10 +1220,14 @@ export class KovraOrchestrator {
         });
 
         for await (const event of stream) {
+          resetIdleTimer();
           if (event.type === "message") {
             answer = event.text;
-          } else if (event.type === "completed" && event.summary) {
-            answer = event.summary;
+          } else if (event.type === "completed") {
+            sawCompleted = true;
+            if (event.summary) {
+              answer = event.summary;
+            }
           } else if (event.type === "quota_error") {
             quotaFailure = { message: event.rawMessage, retryAfterSec: event.retryAfterSec };
             controller.abort();
@@ -1240,7 +1254,14 @@ export class KovraOrchestrator {
           fatalError = msg;
         }
       } finally {
-        clearTimeout(timer);
+        clearTimeout(idleTimer);
+        clearTimeout(hardTimer);
+      }
+
+      if (timedOut && !sawCompleted) {
+        lastFailure = `${driver.profile.id} consultation timed out before final answer`;
+        failoverNotes.push(lastFailure);
+        continue;
       }
 
       if (quotaFailure) {

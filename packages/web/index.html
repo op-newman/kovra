@@ -155,23 +155,27 @@
       </div>
     </main>
 
-    <!-- === 3. RIGHT LIVE DIFF & REVIEW PANEL (Toggleable, Ctrl+D) === -->
+    <!-- === 3. RIGHT LIVE DIFF & FILE PREVIEW PANEL (Toggleable, Ctrl+D) === -->
     <aside class="diff-panel hidden" id="diffPanel">
       <div class="diff-panel-header">
         <div class="diff-panel-title-group">
-          <span class="diff-panel-title">代码变更</span>
+          <div class="diff-mode-tabs">
+            <button type="button" class="diff-tab-btn active" id="tabDiffView">代码 Diff</button>
+            <button type="button" class="diff-tab-btn" id="tabPreviewView">文件预览</button>
+          </div>
           <span class="count-pill" id="diffFileCount">0</span>
         </div>
         <div class="diff-panel-head-actions">
-          <button type="button" class="icon-btn" id="btnRefreshDiff" title="刷新 Diff">↻</button>
-          <button type="button" class="icon-btn" id="btnCloseDiff" title="收起 Diff 面板 (Ctrl+D)">✕</button>
+          <button type="button" class="icon-btn" id="btnRefreshDiff" title="刷新变更与预览">↻</button>
+          <button type="button" class="icon-btn" id="btnCloseDiff" title="收起右侧面板 (Ctrl+D)">✕</button>
         </div>
       </div>
 
+      <div class="diff-path-bar hidden" id="diffPathBar"></div>
       <div class="diff-checkpoint-bar hidden" id="diffCheckpointBar"></div>
       <div class="diff-file-list" id="diffFileList"></div>
       <div class="diff-body" id="diffBody">
-        <div class="empty-hint">选择一个工作区即可实时预览代码变更与单棒快照 Diff。</div>
+        <div class="empty-hint">选择一个工作区即可实时预览产物文件（SVG/图片/文档）与代码变更。</div>
       </div>
       <div class="diff-panel-footer hidden" id="diffFooterActions"></div>
     </aside>

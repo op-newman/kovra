@@ -24,6 +24,9 @@ const state = {
   selectedRunId: null, // null = latest run, "" = all runs
   selectedDiffRunId: "", // "" = whole workspace diff, runId = per-run checkpoint diff
   selectedDiffSnapshot: null,
+  diffPanelMode: "diff", // "diff" | "preview"
+  previewFilePath: "",
+  previewContent: null, // { path, kind: "svg"|"image"|"md"|"text", text?: string, url: string }
   traceEvents: [],
   lastLocalApply: null,
 
@@ -75,9 +78,12 @@ const els = {
   btnSend: document.getElementById("btnSend"),
 
   diffPanel: document.getElementById("diffPanel"),
+  tabDiffView: document.getElementById("tabDiffView"),
+  tabPreviewView: document.getElementById("tabPreviewView"),
   diffFileCount: document.getElementById("diffFileCount"),
   btnRefreshDiff: document.getElementById("btnRefreshDiff"),
   btnCloseDiff: document.getElementById("btnCloseDiff"),
+  diffPathBar: document.getElementById("diffPathBar"),
   diffCheckpointBar: document.getElementById("diffCheckpointBar"),
   diffFileList: document.getElementById("diffFileList"),
   diffBody: document.getElementById("diffBody"),
@@ -399,6 +405,9 @@ window.openThread = async (taskId, opts = {}) => {
   state.selectedTaskId = taskId;
   state.selectedRunId = null;
   state.selectedDiffRunId = "";
+  state.diffPanelMode = "diff";
+  state.previewFilePath = "";
+  state.previewContent = null;
   state.traceEvents = [];
   state.selectedDiffSnapshot = null;
 
@@ -846,6 +855,47 @@ function renderDagProgressBlock(parentTask) {
   </div>`;
 }
 
+function stripKovraProtocolTags(text) {
+  return String(text || "")
+    .replace(/^\s*\[KOVRA_(?:DECISION|DEAD_END):[^\]]*\]\s*$/gim, "")
+    .replace(/\[KOVRA_(?:DECISION|DEAD_END):[^\]]*\]/gi, "")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function isVisualAssetPath(p) {
+  return /\.(svg|png|jpe?g|webp|gif)$/i.test(String(p || ""));
+}
+
+function humanizeToolStep(tool, rawCmd) {
+  const clean = prettifyShellCommand(rawCmd);
+  if (tool && tool !== "shell" && tool !== "run_command") {
+    return `${tool} ${clean}`.slice(0, 110);
+  }
+  const lower = clean.toLowerCase();
+  if (/node\s+--test|npm\s+(?:run\s+)?test|pnpm\s+test|pytest|vitest|jest/.test(lower)) {
+    const target = clean.match(/(tests\/[^\s'"`;]+|--test\s+[^\s'"`;]+)/i)?.[0] || "";
+    return `🧪 运行测试${target ? ` · ${target}` : ""}`;
+  }
+  if (/git\s+(?:diff|status|log|branch|rev-parse|add|commit)/.test(lower)) {
+    const sub = clean.match(/git\s+(?:-c\s+\S+\s+)*([a-z-]+)/i)?.[1] || "status";
+    return `⎇ Git ${sub}`;
+  }
+  if (/set-content|out-file|writefilesync|new-item|apply_patch|>\s*['"]?[\w./\\-]+/.test(lower)) {
+    const file = clean.match(/[\w./\\-]+\.(?:svg|ts|js|mjs|json|md|css|html|txt)/i)?.[0] || "";
+    return `✏️ 写入文件${file ? ` · ${file}` : ""}`;
+  }
+  if (/get-content|\bcat\b|\btype\b|\bhead\b|readfilesync|select-object\s+-first/.test(lower)) {
+    const file = clean.match(/[\w./\\-]+\.(?:svg|ts|js|mjs|json|md|css|html|txt)/i)?.[0] || "";
+    return `📖 读取文件${file ? ` · ${file}` : ""}`;
+  }
+  if (/get-childitem|\bls\b|\bdir\b|select-string|\brg\b|findstr|test-path/.test(lower)) {
+    const target = clean.match(/(?:packages|docs|tests|src)[\w./\\-]*/i)?.[0] || "";
+    return `🔍 查看目录/检索${target ? ` · ${target}` : ""}`;
+  }
+  return `⚙ ${clean.slice(0, 96)}`;
+}
+
 function prettifyShellCommand(raw) {
   let s = String(raw || "").trim();
   s = s.replace(/^"?(?:[A-Za-z]:\\+Windows\\+System32\\+WindowsPowerShell\\+v[\d.]+\\+)?powershell(?:\.exe)?"?\s+-Command\s+/i, "");
@@ -873,7 +923,7 @@ function buildCodexSessionBlocks(events) {
         p.args && typeof p.args === "object" && p.args.command
           ? String(p.args.command)
           : JSON.stringify(p.args ?? {});
-      const cleanLabel = isShell ? prettifyShellCommand(rawCmd) : `${p.tool || "tool"} ${rawCmd}`;
+      const cleanLabel = humanizeToolStep(p.tool, rawCmd);
       currentSteps.push({ kind: "tool", label: cleanLabel, rawInput: rawCmd, status: "running", output: "", time: evt.createdAt });
       continue;
     }
@@ -1014,8 +1064,10 @@ function renderThreadView() {
       return;
     }
     if (blk.kind === "message") {
-      if (activeRun?.summary && blk.text === activeRun.summary.trim()) return;
-      html.push(`<div class="session-commentary">${renderMarkdown(blk.text)}</div>`);
+      const cleanSummary = stripKovraProtocolTags(activeRun?.summary || "");
+      const cleanMsg = stripKovraProtocolTags(blk.text);
+      if (!cleanMsg || (cleanSummary && cleanMsg === cleanSummary)) return;
+      html.push(`<div class="session-commentary">${renderMarkdown(cleanMsg)}</div>`);
       return;
     }
     if (blk.kind === "verification") {
@@ -1035,12 +1087,48 @@ function renderThreadView() {
     }
   });
 
+  // Inline visual artifact showcase (SVG / Images) right inside the thread so icons are IMMEDIATELY visible!
+  const allSnapFiles = [
+    ...(state.selectedDiffSnapshot?.changedFiles || []),
+    ...(state.selectedDiffSnapshot?.untrackedFiles || []),
+  ];
+  const visualFiles = allSnapFiles.filter(isVisualAssetPath);
+  if (visualFiles.length > 0 && task.worktreePath) {
+    html.push(`<div class="inline-artifact-strip">${visualFiles
+      .map((relPath) => {
+        const fileUrl = `/tasks/${encodeURIComponent(task.id)}/file?path=${encodeURIComponent(relPath)}&v=${Date.now()}`;
+        return `<div class="visual-preview-card">
+          <div class="visual-preview-head">
+            <strong style="font-family:var(--mono);font-size:12px">${esc(relPath)}</strong>
+            <button type="button" class="btn-xs" onclick="window.previewWorkspaceFile('${esc(relPath)}')">放大预览</button>
+          </div>
+          <div class="visual-stage-grid">
+            <div class="visual-stage dark">
+              <div class="visual-sizes">
+                <div class="visual-size-item"><img src="${fileUrl}" width="64" height="64" alt="${esc(relPath)}" /><span>64px</span></div>
+                <div class="visual-size-item"><img src="${fileUrl}" width="24" height="24" alt="${esc(relPath)}" /><span>24px</span></div>
+              </div>
+              <span style="font-size:10.5px">深色背景</span>
+            </div>
+            <div class="visual-stage light">
+              <div class="visual-sizes">
+                <div class="visual-size-item"><img src="${fileUrl}" width="64" height="64" alt="${esc(relPath)}" /><span>64px</span></div>
+                <div class="visual-size-item"><img src="${fileUrl}" width="24" height="24" alt="${esc(relPath)}" /><span>24px</span></div>
+              </div>
+              <span style="font-size:10.5px">浅色背景</span>
+            </div>
+          </div>
+        </div>`;
+      })
+      .join("")}</div>`);
+  }
+
   if (isRunningNow) {
     html.push(`<div class="session-live-footer"><span class="spinner"></span><span>${esc(activeRun.driverId)} 正在执行中，新步骤将实时追加…</span></div>`);
   } else if (activeRun?.errorMessage && !activeRun.summary) {
     html.push(`<div class="thread-ref-card state-failed" style="cursor:default"><div class="muted">中断 / 失败原因</div><div style="font-family:var(--mono);font-size:12px;color:#fca5a5">${esc(activeRun.errorMessage)}</div></div>`);
   } else if (activeRun?.summary) {
-    html.push(`<div class="session-final-card">${renderMarkdown(activeRun.summary)}</div>`);
+    html.push(`<div class="session-final-card">${renderMarkdown(stripKovraProtocolTags(activeRun.summary))}</div>`);
   }
 
   if ((task.decisions || []).length > 0) {
@@ -1073,11 +1161,15 @@ window.selectThreadRun = (runId) => {
   if (state.diffPanelOpen) renderDiffPanel();
 };
 
-// === 5. Render Right Live Diff & Review Panel ===
+// === 5. Render Right Live Diff & Visual File Preview Panel ===
 function renderDiffPanel() {
   const task = state.tasksById[state.selectedTaskId];
+  els.tabDiffView.classList.toggle("active", state.diffPanelMode === "diff");
+  els.tabPreviewView.classList.toggle("active", state.diffPanelMode === "preview");
+
   if (!task) {
     els.diffFileCount.textContent = "0";
+    els.diffPathBar.classList.add("hidden");
     els.diffCheckpointBar.classList.add("hidden");
     els.diffFileList.innerHTML = "";
     els.diffBody.innerHTML = `<div class="empty-hint">未选中工作区。</div>`;
@@ -1085,8 +1177,19 @@ function renderDiffPanel() {
     return;
   }
 
+  // Always show exact workspace folder path so the user never wonders where generated files live!
+  if (task.worktreePath) {
+    els.diffPathBar.classList.remove("hidden");
+    els.diffPathBar.innerHTML = `
+      <span class="diff-path-text" title="${esc(task.worktreePath)}">📁 ${esc(task.worktreePath)}</span>
+      <button type="button" class="btn-subtle" onclick="window.copyText(${JSON.stringify(task.worktreePath).replaceAll('"', "&quot;")})">复制路径</button>
+    `;
+  } else {
+    els.diffPathBar.classList.add("hidden");
+  }
+
   const runsWithCp = (task.runs || []).filter((r) => Boolean(r.checkpointRef));
-  if (runsWithCp.length > 0) {
+  if (runsWithCp.length > 0 && state.diffPanelMode === "diff") {
     els.diffCheckpointBar.classList.remove("hidden");
     const opts = [
       `<option value="">累计全部变更</option>`,
@@ -1112,14 +1215,59 @@ function renderDiffPanel() {
   const snap = state.selectedDiffSnapshot;
   const changed = snap?.changedFiles || [];
   const untracked = snap?.untrackedFiles || [];
-  els.diffFileCount.textContent = String(changed.length + untracked.length);
+  const allFiles = [...new Set([...changed, ...untracked])];
+  els.diffFileCount.textContent = String(allFiles.length);
 
-  els.diffFileList.innerHTML = [
-    ...changed.map((f) => `<span class="diff-file-chip">${esc(f)}</span>`),
-    ...untracked.map((f) => `<span class="diff-file-chip is-new">+ ${esc(f)}</span>`),
-  ].join("");
+  els.diffFileList.innerHTML = allFiles
+    .map((f) => {
+      const isNew = untracked.includes(f);
+      const isActive = state.diffPanelMode === "preview" && state.previewFilePath === f;
+      const icon = isVisualAssetPath(f) ? "🎨 " : f.endsWith(".md") ? "📄 " : "";
+      return `<button type="button" class="diff-file-chip ${isNew ? "is-new" : ""} ${isActive ? "active" : ""}" onclick="window.previewWorkspaceFile(${JSON.stringify(f).replaceAll('"', "&quot;")})" title="点击预览 ${esc(f)}">${icon}${isNew ? "+ " : ""}${esc(f)}</button>`;
+    })
+    .join("");
 
-  if (!snap) {
+  if (state.diffPanelMode === "preview") {
+    const pv = state.previewContent;
+    if (!pv) {
+      els.diffBody.innerHTML = `<div class="empty-hint">点击上方任意文件即可直接预览（支持 SVG 图标深浅底渲染、图片、Markdown 与源码）。</div>`;
+    } else if (pv.kind === "svg") {
+      els.diffBody.innerHTML = `<div class="visual-preview-card">
+        <div class="visual-preview-head">
+          <strong style="font-family:var(--mono);font-size:12px">${esc(pv.path)}</strong>
+          <a class="btn-xs" href="${pv.url}" target="_blank" style="text-decoration:none">新标签打开 ↗</a>
+        </div>
+        <div class="visual-stage dark">
+          <div class="visual-sizes">
+            <div class="visual-size-item"><img src="${pv.url}" width="128" height="128" alt="${esc(pv.path)}" /><span>128px</span></div>
+            <div class="visual-size-item"><img src="${pv.url}" width="64" height="64" alt="${esc(pv.path)}" /><span>64px</span></div>
+            <div class="visual-size-item"><img src="${pv.url}" width="32" height="32" alt="${esc(pv.path)}" /><span>32px</span></div>
+            <div class="visual-size-item"><img src="${pv.url}" width="16" height="16" alt="${esc(pv.path)}" /><span>16px</span></div>
+          </div>
+          <span style="font-size:11px">深色背景效果</span>
+        </div>
+        <div class="visual-stage light">
+          <div class="visual-sizes">
+            <div class="visual-size-item"><img src="${pv.url}" width="128" height="128" alt="${esc(pv.path)}" /><span>128px</span></div>
+            <div class="visual-size-item"><img src="${pv.url}" width="64" height="64" alt="${esc(pv.path)}" /><span>64px</span></div>
+            <div class="visual-size-item"><img src="${pv.url}" width="32" height="32" alt="${esc(pv.path)}" /><span>32px</span></div>
+            <div class="visual-size-item"><img src="${pv.url}" width="16" height="16" alt="${esc(pv.path)}" /><span>16px</span></div>
+          </div>
+          <span style="font-size:11px">浅色背景效果</span>
+        </div>
+        <details class="step-group"><summary>▸ 查看 SVG 源码</summary><pre class="diff-pre" style="margin:6px">${esc(pv.text || "")}</pre></details>
+      </div>`;
+    } else if (pv.kind === "image") {
+      els.diffBody.innerHTML = `<div class="visual-preview-card">
+        <div class="visual-preview-head"><strong style="font-family:var(--mono);font-size:12px">${esc(pv.path)}</strong></div>
+        <div class="visual-stage dark"><img class="visual-img-full" src="${pv.url}" alt="${esc(pv.path)}" /></div>
+      </div>`;
+    } else if (pv.kind === "md") {
+      els.diffBody.innerHTML = `<div class="preview-md-card">${renderMarkdown(pv.text || "")}</div>`;
+    } else {
+      els.diffBody.innerHTML = `<pre class="diff-pre">${esc(pv.text || "")}</pre>`;
+    }
+  } else if (!snap) {
     els.diffBody.innerHTML = `<div class="empty-hint">暂无 Diff 快照（可能是只读工作区或已自动回收）。</div>`;
   } else if (!snap.diffExcerpt) {
     els.diffBody.innerHTML = `<div class="empty-hint">当前工作区与基准分支无文件差异。</div>`;
@@ -1156,6 +1304,45 @@ function renderDiffPanel() {
     els.diffFooterActions.classList.add("hidden");
   }
 }
+
+window.previewWorkspaceFile = async (relPath) => {
+  const tid = state.selectedTaskId;
+  if (!tid || !relPath) return;
+  state.diffPanelOpen = true;
+  state.diffPanelMode = "preview";
+  state.previewFilePath = relPath;
+  els.diffPanel.classList.remove("hidden");
+  renderStageHeader();
+  const url = `/tasks/${encodeURIComponent(tid)}/file?path=${encodeURIComponent(relPath)}&v=${Date.now()}`;
+  const lower = relPath.toLowerCase();
+  try {
+    if (lower.endsWith(".svg")) {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      state.previewContent = { path: relPath, kind: "svg", text, url };
+    } else if (/\.(png|jpe?g|webp|gif)$/.test(lower)) {
+      state.previewContent = { path: relPath, kind: "image", url };
+    } else {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      state.previewContent = { path: relPath, kind: lower.endsWith(".md") ? "md" : "text", text, url };
+    }
+    renderDiffPanel();
+  } catch (err) {
+    showToast(`预览文件失败：${err.message}`, "err");
+  }
+};
+
+window.copyText = async (text) => {
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast("已复制到剪贴板", "ok", 1800);
+  } catch {
+    showToast(text, "info", 4000);
+  }
+};
 
 window.switchDiffScope = async (runId) => {
   const tid = state.selectedTaskId;
@@ -1685,6 +1872,23 @@ els.btnNewThread.addEventListener("click", switchToNewThread);
 els.btnCollapseSidebar.addEventListener("click", toggleSidebar);
 els.btnExpandSidebar.addEventListener("click", toggleSidebar);
 els.btnCloseDiff.addEventListener("click", () => toggleDiffPanel(false));
+els.tabDiffView.addEventListener("click", () => {
+  state.diffPanelMode = "diff";
+  renderDiffPanel();
+});
+els.tabPreviewView.addEventListener("click", () => {
+  state.diffPanelMode = "preview";
+  const allFiles = [
+    ...(state.selectedDiffSnapshot?.changedFiles || []),
+    ...(state.selectedDiffSnapshot?.untrackedFiles || []),
+  ];
+  if (!state.previewFilePath && allFiles.length > 0) {
+    const firstPreferred = allFiles.find(isVisualAssetPath) || allFiles[0];
+    void window.previewWorkspaceFile(firstPreferred);
+    return;
+  }
+  renderDiffPanel();
+});
 els.btnRefreshDiff.addEventListener("click", () => {
   if (state.selectedTaskId) void loadThreadData(state.selectedTaskId);
 });

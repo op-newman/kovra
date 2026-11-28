@@ -213,6 +213,24 @@ test("Workspace v2: .worktreeinclude + .kovra/workspace.json bootstrap (symlinks
       // Run task 1 so it edits app.mjs and creates new_feature.mjs
       await runtime.orchestrator.runTask(task.id);
 
+      // Verify staged new SVG file is captured by captureSnapshot (`git diff HEAD`) AND served cleanly by GET /tasks/:id/file!
+      writeFileSync(join(task.worktreePath, "logo.svg"), `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><circle cx="32" cy="32" r="20"/></svg>\n`, "utf8");
+      execFileSync("git", ["add", "logo.svg"], { cwd: task.worktreePath, windowsHide: true });
+      const stagedSnap = await runtime.workspace.captureSnapshot(task.worktreePath, task.branchName);
+      assert.equal(stagedSnap.changedFiles.includes("logo.svg"), true);
+      assert.match(stagedSnap.diffExcerpt, /logo\.svg/, "captureSnapshot must include staged (`git add`) files via git diff HEAD");
+
+      const svgRes = await fetch(`${url}/tasks/${task.id}/file?path=logo.svg`);
+      assert.equal(svgRes.status, 200);
+      assert.match(svgRes.headers.get("content-type") ?? "", /image\/svg\+xml/);
+      assert.match(await svgRes.text(), /<svg/);
+
+      const travRes = await fetch(`${url}/tasks/${task.id}/file?path=../secret.txt`);
+      assert.equal(travRes.status, 400);
+
+      // Remove staged logo.svg before testing apply-local below
+      execFileSync("git", ["rm", "-f", "logo.svg"], { cwd: task.worktreePath, windowsHide: true });
+
       // 2. Codex-style "Apply to Local" over HTTP -> previews edits onto main repo + captures safety checkpoint!
       const applyRes = await fetch(`${url}/tasks/${task.id}/apply-local`, {
         method: "POST",

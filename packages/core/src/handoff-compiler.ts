@@ -274,11 +274,16 @@ export function renderInitialPrompt(task: TaskLedger, role: AgentRole, repoMemor
 
   sections.push(
     "",
+    "## Runtime Environment",
+    process.platform === "win32"
+      ? "- OS: Windows PowerShell 5.1 — separate chained commands with `;` (NOT `&&`); do not assume `rg` or global `tsc` exist; if `git` warns about dubious ownership inside a worktree, pass `-c safe.directory=*`."
+      : `- OS: ${process.platform} — keep commands minimal and portable.`,
+    "",
     "## Kovra Collaboration Protocol",
     "- Stay scoped to the goal and keep edits clean inside the assigned workspace.",
     "- When you make an important architectural decision, emit a line: `[KOVRA_DECISION: <concise decision>]`.",
     "- If an approach fails and should not be retried by future agents, emit: `[KOVRA_DEAD_END: <approach> | <why it failed>]`.",
-    "- End with a concise summary of what changed and how it was verified.",
+    "- End with a concise, human-readable summary of what changed and how it was verified.",
   );
 
   return sections.join("\n");

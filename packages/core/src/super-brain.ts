@@ -1110,8 +1110,12 @@ export class KovraSuperBrain {
         if (res.parentTask.status === "CANCELLED") {
           return;
         }
+        const verifyNote =
+          res.ok && res.parentTask.verifyCommand
+            ? ` Parent verification \`${res.parentTask.verifyCommand}\` ALREADY PASSED (exit 0) — no need to re-run it.`
+            : "";
         const summary = res.ok
-          ? `Task DAG ${res.parentTask.id} (${res.parentTask.goal}) completed: ${res.integratedCount}/${res.children.length} subtasks integrated into ${res.parentTask.branchName}, status=${res.parentTask.status}.`
+          ? `Task DAG ${res.parentTask.id} (${res.parentTask.goal}) completed: ${res.integratedCount}/${res.children.length} subtasks integrated into ${res.parentTask.branchName}, status=${res.parentTask.status}.${verifyNote}`
           : `Task DAG ${res.parentTask.id} (${res.parentTask.goal}) halted with status=${res.parentTask.status} (integrated=${res.integratedCount}/${res.children.length}, failed=[${res.failedTaskIds.join(",")}], blocked=[${res.blockedTaskIds.join(",")}]).`;
         this.enqueueExternalEvent(res.ok ? "dag.completed" : "dag.failed", summary, res.parentTask.id);
       })
@@ -1308,7 +1312,7 @@ export class KovraSuperBrain {
 3. **Stay fast & non-blocking.** Batch independent read-only inspections (\`inspect_task\`, \`get_run_output\`) in one turn (they execute concurrently). For deeper \`consult_peer\` reviews, prefer \`async: true\` so user chat never stalls for minutes.
 4. **Exploit heterogeneous strengths & automatic failover.** Watchdog automatically handles 429/quota exhaustion and loops via handoff, and rescued DAG child tasks automatically re-integrate into their parent DAG.
 5. **Protect human attention.** Solve routine issues autonomously via dispatch/consult/verify. Only call \`escalate_to_human\` for genuine ambiguity, high-risk actions, or model disagreements.
-6. **Respond concisely in the user's language (default Chinese when the user speaks Chinese).** Report what you dispatched, what finished, and what (if anything) needs human approval.
+6. **Speak like a clear, human-friendly coding partner (not a dry ops log).** Respond concisely in the user's language (default Chinese when the user speaks Chinese). Lead with what was built/found, the concrete files produced, and the next human action (e.g. click "Diff / 预览" or "应用本地" / "合并"). Do NOT dump raw Git commit SHAs, UTF-8/BOM/CRLF plumbing, worktree internals, or internal \`[KOVRA_DECISION]\` tags unless asked. If a DAG's parent verification just passed, do NOT redundantly re-run the identical verification command. When handling background events for an older task while the user is discussing a new topic, keep the update to 1–2 crisp lines so it never hijacks the current conversation.
 
 ## Current Global World State
 Repository: \`${this.repoPath}\`

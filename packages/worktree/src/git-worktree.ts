@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, unlinkSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -340,11 +340,16 @@ export class GitWorktreeManager implements WorkspaceAdapter {
       };
     }
 
-    const [headRes, statusRes, statRes, diffRes] = await Promise.all([
+    const [headRes, statusRes] = await Promise.all([
       runGit(absPath, ["rev-parse", "--short", "HEAD"]),
       runGit(absPath, ["status", "--porcelain"]),
-      runGit(absPath, ["diff", "--stat"]),
-      runGit(absPath, ["diff"]),
+    ]);
+    // Diff against HEAD (when present) so BOTH staged (e.g. `git add`) and unstaged edits are captured!
+    const diffArgs = headRes.ok ? ["diff", "HEAD"] : ["diff", "--cached"];
+    const statArgs = headRes.ok ? ["diff", "HEAD", "--stat"] : ["diff", "--cached", "--stat"];
+    const [statRes, diffRes] = await Promise.all([
+      runGit(absPath, statArgs),
+      runGit(absPath, diffArgs),
     ]);
 
     const changedFiles: string[] = [];
@@ -1289,7 +1294,19 @@ export class GitWorktreeManager implements WorkspaceAdapter {
     }
 
     if (absRepo !== absWt) {
-      await runGit(absRepo, ["worktree", "remove", "--force", absWt]);
+      // Retry worktree removal on Windows where a just-finished persistent worker may briefly hold a handle.
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const rmRes = await runGit(absRepo, ["worktree", "remove", "--force", absWt]);
+        if (rmRes.ok || !existsSync(absWt)) break;
+        await new Promise((r) => setTimeout(r, 250 * (attempt + 1)));
+      }
+      if (existsSync(absWt)) {
+        try {
+          rmSync(absWt, { recursive: true, force: true, maxRetries: 4, retryDelay: 200 });
+        } catch {
+          // best-effort fallback
+        }
+      }
       await runGit(absRepo, ["worktree", "prune"]);
     }
     if (derivedTaskId) {

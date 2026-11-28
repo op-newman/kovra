@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { dirname, join } from "node:path";
+import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   computeKovraMetrics,
@@ -622,6 +622,55 @@ export class KovraDaemonServer {
           recordDeadEnd: body.recordDeadEnd !== false,
         });
         sendJson(res, 200, { ok: true, ...resObj });
+        return;
+      }
+
+      const fileMatch = /^\/tasks\/([^/]+)\/file$/.exec(path);
+      if (method === "GET" && fileMatch) {
+        const task = this.runtime.ledger.getTask(decodeURIComponent(fileMatch[1]));
+        if (!task) {
+          sendJson(res, 404, { error: "Task not found" });
+          return;
+        }
+        const rel = (url.searchParams.get("path") ?? "").trim().replace(/^[/\\]+/, "");
+        if (!rel || rel.includes("..")) {
+          sendJson(res, 400, { error: "Invalid file path" });
+          return;
+        }
+        const rootDir = resolve(task.worktreePath || task.repoPath);
+        const absFile = resolve(rootDir, rel);
+        const rootPrefix = rootDir.endsWith("\\") || rootDir.endsWith("/") ? rootDir : `${rootDir}${process.platform === "win32" ? "\\" : "/"}`;
+        if (absFile !== rootDir && !absFile.toLowerCase().startsWith(rootPrefix.toLowerCase())) {
+          sendJson(res, 403, { error: "Path escapes task workspace" });
+          return;
+        }
+        if (!existsSync(absFile)) {
+          sendJson(res, 404, { error: `File not found in workspace: ${rel}` });
+          return;
+        }
+        const ext = extname(absFile).toLowerCase();
+        const mimeMap: Record<string, string> = {
+          ".svg": "image/svg+xml; charset=utf-8",
+          ".png": "image/png",
+          ".jpg": "image/jpeg",
+          ".jpeg": "image/jpeg",
+          ".webp": "image/webp",
+          ".gif": "image/gif",
+          ".md": "text/markdown; charset=utf-8",
+          ".json": "application/json; charset=utf-8",
+          ".html": "text/html; charset=utf-8",
+          ".css": "text/css; charset=utf-8",
+          ".js": "text/javascript; charset=utf-8",
+          ".mjs": "text/javascript; charset=utf-8",
+          ".ts": "text/plain; charset=utf-8",
+        };
+        const contentType = mimeMap[ext] ?? "text/plain; charset=utf-8";
+        const buf = readFileSync(absFile);
+        res.writeHead(200, {
+          "Content-Type": contentType,
+          "Cache-Control": "no-store",
+        });
+        res.end(buf);
         return;
       }
 

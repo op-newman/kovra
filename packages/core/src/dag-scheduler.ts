@@ -716,9 +716,16 @@ export class KovraDagScheduler {
 
     // All child branches are integrated into `kovra/<parentId>`!
     // Run the parent task's full integration verification gate if configured.
+    let parentVerificationSummary: { command: string; ok: boolean; exitCode: number; durationMs: number } | undefined;
     if (parent.verifyCommand) {
       this.setTaskStatus(parentTaskId, "VERIFYING");
       const verification = await this.orchestrator.verify(parentTaskId, parent.verifyCommand);
+      parentVerificationSummary = {
+        command: verification.command,
+        ok: verification.ok,
+        exitCode: verification.exitCode,
+        durationMs: verification.durationMs,
+      };
 
       if (!verification.ok) {
         const failureSnippet = [verification.stdout.trim(), verification.stderr.trim()]
@@ -771,6 +778,7 @@ export class KovraDagScheduler {
         branchName: parent.branchName,
         integratedCount,
         total: children.length,
+        verification: parentVerificationSummary,
       },
     });
 
