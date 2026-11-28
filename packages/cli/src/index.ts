@@ -1,6 +1,12 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
-import type { KovraSystemEvent, PermissionMode } from "../../core/src/index.ts";
+import {
+  formatMetricsMarkdown,
+  formatMetricsTable,
+  type KovraMetricsSnapshot,
+  type KovraSystemEvent,
+  type PermissionMode,
+} from "../../core/src/index.ts";
 import {
   createKovraRuntime,
   initKovraWorkspace,
@@ -69,6 +75,77 @@ function getListFlag(flags: ParsedArgs["flags"], key: string): string[] {
   return [];
 }
 
+/** Treats a flag as enabled unless it is explicitly present as a falsy string. */
+function hasFlag(flags: ParsedArgs["flags"], key: string): boolean {
+  const val = flags[key];
+  if (val === undefined) return false;
+  if (typeof val === "string") return val !== "false" && val !== "0";
+  return true;
+}
+
+const DEFAULT_DAEMON_URL = "http://127.0.0.1:4318";
+
+/**
+ * `kovra stats` renders the metrics snapshot served by a running daemon's
+ * `GET /metrics` endpoint. It never starts or mutates anything: it only reads.
+ */
+async function runStatsCommand(flags: ParsedArgs["flags"]): Promise<number> {
+  const asJson = hasFlag(flags, "json");
+  const asMarkdown = hasFlag(flags, "md");
+  if (asJson && asMarkdown) {
+    console.error("Error: --json and --md are mutually exclusive. Pick one output format.");
+    return 1;
+  }
+
+  const host = getStringFlag(flags, "host");
+  const port = getStringFlag(flags, "port");
+  const explicitUrl = getStringFlag(flags, "url");
+  const baseUrl = (
+    explicitUrl ?? (host || port ? `http://${host ?? "127.0.0.1"}:${port ?? 4318}` : DEFAULT_DAEMON_URL)
+  ).replace(/\/+$/, "");
+
+  let response: Response;
+  try {
+    response = await fetch(`${baseUrl}/metrics`, { headers: { Accept: "application/json" } });
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    console.error(`Error: cannot reach Kovra daemon at ${baseUrl}: ${reason}`);
+    console.error("Start it with: kovra daemon start [--port <4318>]");
+    return 1;
+  }
+
+  if (!response.ok) {
+    let detail = "";
+    try {
+      detail = (await response.text()).trim();
+    } catch {
+      // ignore unreadable bodies
+    }
+    const suffix = detail ? `: ${detail.slice(0, 300)}` : "";
+    console.error(`Error: GET ${baseUrl}/metrics failed with HTTP ${response.status}${suffix}`);
+    return 1;
+  }
+
+  let snapshot: KovraMetricsSnapshot;
+  try {
+    snapshot = (await response.json()) as KovraMetricsSnapshot;
+  } catch (err) {
+    console.error(
+      `Error: invalid JSON metrics response from ${baseUrl}/metrics: ${err instanceof Error ? err.message : String(err)}`,
+    );
+    return 1;
+  }
+
+  if (asJson) {
+    console.log(JSON.stringify(snapshot, null, 2));
+  } else if (asMarkdown) {
+    console.log(formatMetricsMarkdown(snapshot));
+  } else {
+    console.log(formatMetricsTable(snapshot));
+  }
+  return 0;
+}
+
 function printUsage(): void {
   console.log(`Kovra — Heterogeneous Super-Agent Orchestrator
 
@@ -86,6 +163,8 @@ Usage:
   kovra answer <task-id> "<reply>" [--resume] [--router-driver <id>] [--repo <path>]
   kovra review <task-id> [--by <driver>] [--rounds <n>] [--repo <path>]
   kovra status [task-id] [--repo <path>]
+  kovra stats [--json | --md] [--url <http://127.0.0.1:4318>] [--host <h>] [--port <p>]
+              Fetch runtime observability metrics from a running daemon's GET /metrics
   kovra logs <task-id> [--limit <n>] [--repo <path>]
   kovra memory list [--repo <path>]
   kovra memory add <key> "<content>" [--repo <path>]
@@ -153,6 +232,10 @@ export async function runCli(argv: string[]): Promise<number> {
     console.log(`Initialized Kovra config at ${configPath}`);
     console.log(`Playbook (soft Router guidelines) at ${playbookPath}`);
     return 0;
+  }
+
+  if (cmd === "stats") {
+    return await runStatsCommand(flags);
   }
 
   const runtime = createKovraRuntime({

@@ -10,3 +10,5 @@ export * from "./dag-scheduler.ts";
 export * from "./super-router.ts";
 export * from "./openai-client.ts";
 export * from "./super-brain.ts";
+export * from "./metrics.ts";
+export * from "./report-formatter.ts";

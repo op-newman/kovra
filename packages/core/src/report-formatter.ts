@@ -90,6 +90,8 @@ export interface MetricsSnapshotInput {
   /** Counts keyed by task status, e.g. `{ DONE: 3, FAILED: 1 }`. */
   statusDistribution?: Record<string, number | null | undefined>;
   byStatus?: Record<string, number | null | undefined>;
+  /** Alias for `statusDistribution`, as emitted on a real `KovraMetricsSnapshot`. */
+  tasksByStatus?: Record<string, number | null | undefined>;
   /** Total number of runs (agent executions). */
   runCount?: number;
   runs?: number;
@@ -99,9 +101,13 @@ export interface MetricsSnapshotInput {
   /** Handoff totals plus an optional breakdown by reason. */
   handoff?: HandoffMetricsInput | number | null;
   handoffs?: HandoffMetricsInput | number | null;
+  /** Alias for the handoff total, as emitted on a real `KovraMetricsSnapshot`. */
+  totalHandoffs?: number;
   /** Checkpoint (snapshot / rollback) totals. */
   checkpoint?: CheckpointMetricsInput | number | null;
   checkpoints?: CheckpointMetricsInput | number | null;
+  /** Alias for checkpoints captured (runs holding a hidden checkpoint ref). */
+  runsWithCheckpoint?: number;
   /** DAG parent / child structural statistics. */
   dag?: DagMetricsInput | null;
 }
@@ -310,7 +316,14 @@ function statusRank(status: string): number {
 function normalizeStatus(source: Record<string, unknown>): NormalizedCount[] {
   const primary = source["statusDistribution"];
   const fallback = source["byStatus"];
-  const raw = isRecord(primary) ? primary : isRecord(fallback) ? fallback : undefined;
+  const alias = source["tasksByStatus"];
+  const raw = isRecord(primary)
+    ? primary
+    : isRecord(fallback)
+      ? fallback
+      : isRecord(alias)
+        ? alias
+        : undefined;
   if (!raw) return [];
 
   const counts: NormalizedCount[] = [];
@@ -350,7 +363,7 @@ function normalizeSnapshot(snapshot: MetricsSnapshotInput): NormalizedReport {
     undefined,
   );
 
-  const handoffRaw = source["handoff"] ?? source["handoffs"];
+  const handoffRaw = source["handoff"] ?? source["handoffs"] ?? source["totalHandoffs"];
   let handoffTotal: number | undefined;
   let handoffReasons: NormalizedCount[] = [];
   if (typeof handoffRaw === "number") {
@@ -363,7 +376,7 @@ function normalizeSnapshot(snapshot: MetricsSnapshotInput): NormalizedReport {
     }
   }
 
-  const checkpointRaw = source["checkpoint"] ?? source["checkpoints"];
+  const checkpointRaw = source["checkpoint"] ?? source["checkpoints"] ?? source["runsWithCheckpoint"];
   let checkpointsCaptured: number | undefined;
   let checkpointsReverted: number | undefined;
   if (typeof checkpointRaw === "number") {
