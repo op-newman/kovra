@@ -5,6 +5,7 @@ import {
   DriverRouter,
   EventBus,
   HandoffCompiler,
+  KovraHookRegistry,
   KovraOrchestrator,
   KovraSuperBrain,
   LedgerStore,
@@ -14,6 +15,7 @@ import {
   type BrainChatCompleter,
   type BrainConfig,
   type KovraConfig,
+  type KovraExtensionHooks,
   type NotificationConfig,
 } from "../../core/src/index.ts";
 import { createDefaultDrivers } from "../../drivers/src/index.ts";
@@ -26,6 +28,7 @@ export interface CreateRuntimeOptions {
   dataDir?: string;
   useIsolatedWorktree?: boolean;
   drivers?: AgentDriver[];
+  hooks?: KovraExtensionHooks[];
   configOverrides?: Partial<KovraConfig>;
   brainCompleter?: BrainChatCompleter;
 }
@@ -212,12 +215,18 @@ export function createKovraRuntime(options: CreateRuntimeOptions = {}): KovraRun
     }),
   );
 
+  const hooks = new KovraHookRegistry();
+  for (const ext of options.hooks ?? []) {
+    hooks.register(ext);
+  }
+
   const orchestrator = new KovraOrchestrator({
     ledger,
     router,
     workspace,
     bus,
     handoffCompiler,
+    hooks,
     config,
   });
   const superRouter = new SuperAgentRouter(orchestrator);
@@ -269,6 +278,13 @@ export function createKovraRuntime(options: CreateRuntimeOptions = {}): KovraRun
     close: () => {
       eventEngine.stop();
       notifier.stop();
+      for (const drv of router.list()) {
+        try {
+          void drv.dispose?.();
+        } catch {
+          // ignore driver dispose errors
+        }
+      }
       ledger.close();
     },
   };

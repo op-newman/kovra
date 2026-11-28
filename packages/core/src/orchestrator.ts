@@ -11,6 +11,7 @@ import {
   renderHandoffPrompt,
   renderInitialPrompt,
 } from "./handoff-compiler.ts";
+import { HookBlockedError, KovraHookRegistry } from "./hooks.ts";
 import type { LedgerStore } from "./ledger-store.ts";
 import type { DriverRouter } from "./router.ts";
 import type {
@@ -103,6 +104,7 @@ export class KovraOrchestrator {
   readonly handoffCompiler: HandoffCompiler;
   readonly config: KovraConfig;
   readonly dag: KovraDagScheduler;
+  readonly hooks: KovraHookRegistry;
 
   private readonly activeAbortControllers = new Map<
     string,
@@ -115,6 +117,7 @@ export class KovraOrchestrator {
     workspace: WorkspaceAdapter;
     bus?: EventBus;
     handoffCompiler?: HandoffCompiler;
+    hooks?: KovraHookRegistry;
     config: KovraConfig;
   }) {
     this.ledger = deps.ledger;
@@ -122,6 +125,7 @@ export class KovraOrchestrator {
     this.workspace = deps.workspace;
     this.bus = deps.bus ?? new EventBus();
     this.handoffCompiler = deps.handoffCompiler ?? new HandoffCompiler();
+    this.hooks = deps.hooks ?? new KovraHookRegistry();
     this.config = deps.config;
     this.dag = new KovraDagScheduler(this);
   }
@@ -297,7 +301,33 @@ export class KovraOrchestrator {
     const maxFailovers = task.routingPolicy.maxFailovers ?? 3;
     const excludedDrivers = new Set<string>(options.excludeDrivers ?? []);
 
+    // Run typed `beforeDispatch` extension hooks (may rewrite driver/permission/instruction or block).
+    let effectivePermissionMode: PermissionMode = options.permissionMode ?? this.config.permissionMode;
+    let effectiveRoleInstruction = options.roleInstruction;
     let explicitDriverId = options.driverId;
+    try {
+      const hookCtx = await this.hooks.runBeforeDispatch({
+        task,
+        role,
+        driverId: explicitDriverId,
+        permissionMode: effectivePermissionMode,
+        instruction: effectiveRoleInstruction,
+      });
+      explicitDriverId = hookCtx.driverId;
+      effectivePermissionMode = hookCtx.permissionMode;
+      effectiveRoleInstruction = hookCtx.instruction;
+    } catch (err) {
+      if (err instanceof HookBlockedError) {
+        this.bus.emit({
+          type: "hook.blocked",
+          taskId,
+          timestamp: Date.now(),
+          data: { hookName: err.hookName, stage: err.stage, message: err.message },
+        });
+      }
+      throw err;
+    }
+
     let currentHandoff = options.handoffPack;
     let failoverCount = 0;
 
@@ -337,11 +367,11 @@ export class KovraOrchestrator {
 
       const repoMemory = this.ledger.listMemory(task.repoPath, 15);
       const basePrompt = currentHandoff
-        ? renderHandoffPrompt(currentHandoff, role, options.roleInstruction)
+        ? renderHandoffPrompt(currentHandoff, role, effectiveRoleInstruction)
         : renderInitialPrompt(task, role, repoMemory);
       const prompt =
-        !currentHandoff && options.roleInstruction
-          ? `${basePrompt}\n\n## Specific Instruction\n${options.roleInstruction}`
+        !currentHandoff && effectiveRoleInstruction
+          ? `${basePrompt}\n\n## Specific Instruction\n${effectiveRoleInstruction}`
           : basePrompt;
 
       const outcome = await this.executeSingleRun({
@@ -349,8 +379,14 @@ export class KovraOrchestrator {
         driver,
         role,
         prompt,
-        permissionMode: options.permissionMode ?? this.config.permissionMode,
+        permissionMode: effectivePermissionMode,
         handoffInId: currentHandoff?.id,
+      });
+
+      await this.hooks.runAfterRun({
+        task: this.requireTask(taskId),
+        run: outcome.run,
+        outcomeKind: outcome.kind,
       });
 
       if (outcome.kind === "completed") {
@@ -632,8 +668,29 @@ export class KovraOrchestrator {
       }
     }
 
-    const commitMessage =
+    let commitMessage =
       options.commitMessage?.trim() || `feat(${task.id}): ${task.goal.slice(0, 80)}`;
+    const preMergeSnapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
+    try {
+      const mergeHookCtx = await this.hooks.runBeforeMerge({
+        task,
+        snapshot: preMergeSnapshot,
+        commitMessage,
+        force: options.force === true,
+      });
+      commitMessage = mergeHookCtx.commitMessage;
+    } catch (err) {
+      if (err instanceof HookBlockedError) {
+        this.bus.emit({
+          type: "hook.blocked",
+          taskId,
+          timestamp: Date.now(),
+          data: { hookName: err.hookName, stage: err.stage, message: err.message },
+        });
+      }
+      throw err;
+    }
+
     const result = await this.workspace.mergeWorktree({
       repoPath: task.repoPath,
       worktreePath: task.worktreePath,
@@ -1052,6 +1109,7 @@ export class KovraOrchestrator {
       timestamp: entry.createdAt,
       data: { escalationId: entry.id, question: entry.question, options: entry.options, reason: entry.reason },
     });
+    void this.hooks.runOnEscalation({ task: this.requireTask(taskId), escalation: entry });
     return entry;
   }
 
@@ -1333,6 +1391,13 @@ export class KovraOrchestrator {
             driverId: params.driver.profile.id,
             timestamp: run.endedAt,
             data: { action: "failover", reason: verdict.reason, detail: verdict.detail },
+          });
+          await this.hooks.runOnWatchdogAlert({
+            taskId: params.task.id,
+            runId,
+            driverId: params.driver.profile.id,
+            reason: verdict.reason ?? "ERROR_RECOVERY",
+            detail: verdict.detail,
           });
 
           return {

@@ -7,6 +7,7 @@ import {
   type NormalizedAgentEvent,
   type WorkerRunInput,
 } from "../../core/src/index.ts";
+import { CodexAppServerClient } from "./codex-app-server.ts";
 import {
   AsyncEventQueue,
   probeBinaryVersion,
@@ -19,6 +20,17 @@ export interface CodexDriverOptions {
   binaryPath?: string;
   model?: string;
   extraArgs?: string[];
+  /**
+   * Execution transport:
+   * - "auto" (default): uses persistent bidirectional `codex app-server` when available, falling back seamlessly to `codex exec --json`.
+   * - "app-server": forces persistent JSON-RPC `codex app-server`.
+   * - "exec": forces one-shot `codex exec --json` child process per run.
+   */
+  transport?: "auto" | "app-server" | "exec";
+  /** Reuse warm app-server thread across follow-up turns on the same task (default true). */
+  reuseWarmThreads?: boolean;
+  /** Optional pre-built app-server client (for testing). */
+  appServerClient?: CodexAppServerClient;
 }
 
 export class CodexDriver implements AgentDriver {
@@ -35,15 +47,31 @@ export class CodexDriver implements AgentDriver {
   private readonly explicitBinaryPath?: string;
   private readonly defaultModel?: string;
   private readonly extraArgs: string[];
+  private readonly transport: "auto" | "app-server" | "exec";
+  private readonly reuseWarmThreads: boolean;
+  private appServerClient?: CodexAppServerClient;
+  private appServerDisabled = false;
   private readonly activeProcesses = new Map<string, () => void>();
+  private readonly appServerRunIds = new Set<string>();
 
   constructor(options: CodexDriverOptions = {}) {
     this.explicitBinaryPath = options.binaryPath;
     this.defaultModel = options.model;
     this.extraArgs = options.extraArgs ?? [];
+    this.transport = options.transport ?? "auto";
+    this.reuseWarmThreads = options.reuseWarmThreads ?? true;
+    this.appServerClient = options.appServerClient;
   }
 
   async probeHealth(): Promise<DriverHealth> {
+    if (this.appServerClient) {
+      return {
+        driverId: this.profile.id,
+        available: true,
+        protocol: "acp",
+        version: "codex-app-server",
+      };
+    }
     const binaryPath = await resolveBinary("codex", this.explicitBinaryPath);
     if (!binaryPath) {
       return {
@@ -57,17 +85,83 @@ export class CodexDriver implements AgentDriver {
     return {
       driverId: this.profile.id,
       available: true,
-      protocol: this.profile.protocol,
+      protocol: this.transport === "exec" ? "headless-json" : "acp",
       binaryPath,
       version,
     };
   }
 
+  async respondPermission(runId: string, requestId: string, allow: boolean): Promise<void> {
+    if (this.appServerRunIds.has(runId) && this.appServerClient) {
+      await this.appServerClient.respondPermission(runId, requestId, allow);
+    }
+  }
+
   async interrupt(runId: string): Promise<void> {
+    if (this.appServerRunIds.has(runId) && this.appServerClient) {
+      await this.appServerClient.interruptRun(runId);
+      return;
+    }
     this.activeProcesses.get(runId)?.();
   }
 
+  async dispose(): Promise<void> {
+    await this.appServerClient?.dispose();
+    this.appServerClient = undefined;
+  }
+
   async *startRun(input: WorkerRunInput): AsyncIterable<NormalizedAgentEvent> {
+    // 1. Prefer persistent bidirectional `codex app-server` when enabled (T3 Code pattern).
+    const wantAppServer =
+      this.transport === "app-server" || (this.transport === "auto" && !this.appServerDisabled);
+
+    if (wantAppServer) {
+      let client = this.appServerClient;
+      if (!client) {
+        const binaryPath = await resolveBinary("codex", this.explicitBinaryPath);
+        if (!binaryPath) {
+          yield { type: "error", fatal: true, message: 'Codex CLI ("codex") not found in PATH' };
+          return;
+        }
+        client = new CodexAppServerClient({
+          binaryPath,
+          cwd: input.worktreePath,
+          extraArgs: this.extraArgs,
+        });
+        this.appServerClient = client;
+      }
+
+      try {
+        await client.ensureConnected();
+        this.appServerRunIds.add(input.runId);
+        try {
+          for await (const evt of client.runTurn(input, {
+            defaultModel: this.defaultModel,
+            reuseWarmThread: this.reuseWarmThreads,
+          })) {
+            yield evt;
+          }
+          return;
+        } finally {
+          this.appServerRunIds.delete(input.runId);
+        }
+      } catch (err) {
+        if (this.transport === "app-server") {
+          yield {
+            type: "error",
+            fatal: true,
+            message: `codex app-server failed: ${err instanceof Error ? err.message : String(err)}`,
+          };
+          return;
+        }
+        // In "auto" mode, transparently fall back to one-shot `codex exec --json`.
+        this.appServerDisabled = true;
+        await this.appServerClient?.dispose();
+        this.appServerClient = undefined;
+      }
+    }
+
+    // 2. Fallback / explicit one-shot `codex exec --json` mode.
     const binaryPath = await resolveBinary("codex", this.explicitBinaryPath);
     if (!binaryPath) {
       yield { type: "error", fatal: true, message: 'Codex CLI ("codex") not found in PATH' };

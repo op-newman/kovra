@@ -5,6 +5,7 @@ import {
   createKovraRuntime,
   initKovraWorkspace,
   KovraDaemonServer,
+  KovraMcpServer,
 } from "../../daemon/src/index.ts";
 
 interface ParsedArgs {
@@ -90,6 +91,7 @@ Usage:
   kovra memory add <key> "<content>" [--repo <path>]
   kovra cooldown clear <driver-id> [--repo <path>]
   kovra daemon start [--port <4318>] [--host <127.0.0.1>] [--repo <path>]
+  kovra mcp [--repo <path>]   Start Kovra MCP Server over stdio (JSON-RPC 2.0)
 `);
 }
 
@@ -421,6 +423,14 @@ export async function runCli(argv: string[]): Promise<number> {
       }
       runtime.ledger.clearDriverCooldown(driverId);
       console.log(`Cleared cooldown for driver "${driverId}".`);
+      return 0;
+    }
+
+    if (cmd === "mcp") {
+      const { loadWorkspaceHooks } = await import("../../core/src/index.ts");
+      await loadWorkspaceHooks(runtime.config.dataDir, runtime.orchestrator.hooks);
+      const mcp = new KovraMcpServer(runtime);
+      await mcp.startStdio();
       return 0;
     }
 

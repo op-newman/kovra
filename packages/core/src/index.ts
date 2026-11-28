@@ -3,6 +3,7 @@ export * from "./event-bus.ts";
 export * from "./ledger-store.ts";
 export * from "./handoff-compiler.ts";
 export * from "./watchdog.ts";
+export * from "./hooks.ts";
 export * from "./router.ts";
 export * from "./orchestrator.ts";
 export * from "./dag-scheduler.ts";

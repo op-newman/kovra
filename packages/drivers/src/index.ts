@@ -5,6 +5,7 @@ import { DshDriver, type DshDriverOptions } from "./dsh-driver.ts";
 
 export * from "./process-utils.ts";
 export * from "./acp-client.ts";
+export * from "./codex-app-server.ts";
 export * from "./codex-driver.ts";
 export * from "./claude-driver.ts";
 export * from "./dsh-driver.ts";

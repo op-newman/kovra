@@ -5,6 +5,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   DagValidationError,
+  HookBlockedError,
+  loadWorkspaceHooks,
   OpenAiCompatibleClient,
   type AgentRole,
   type KovraSystemEvent,
@@ -37,6 +39,7 @@ export class KovraDaemonServer {
   async start(): Promise<{ host: string; port: number; url: string }> {
     // Reconcile any stale RUNNING / VERIFYING / HANDING_OFF tasks from a previous crash/stop.
     this.runtime.ledger.reconcileStaleRuns();
+    await loadWorkspaceHooks(this.runtime.config.dataDir, this.runtime.orchestrator.hooks);
     this.runtime.notifier.start();
     this.runtime.eventEngine.start();
 
@@ -741,6 +744,10 @@ export class KovraDaemonServer {
     } catch (err) {
       if (err instanceof HttpBadRequestError || err instanceof DagValidationError) {
         sendJson(res, 400, { error: err.message });
+        return;
+      }
+      if (err instanceof HookBlockedError) {
+        sendJson(res, 409, { error: err.message, hookName: err.hookName, stage: err.stage });
         return;
       }
       const message = err instanceof Error ? err.message : String(err);

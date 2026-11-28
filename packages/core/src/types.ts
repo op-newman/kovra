@@ -302,6 +302,7 @@ export interface AgentDriver {
   startRun(input: WorkerRunInput): AsyncIterable<NormalizedAgentEvent>;
   respondPermission?(runId: string, requestId: string, allow: boolean): Promise<void>;
   interrupt?(runId: string): Promise<void>;
+  dispose?(): Promise<void> | void;
 }
 
 export interface MergeResult {
@@ -428,7 +429,8 @@ export interface KovraSystemEvent {
     | "notification.sent"
     | "driver.cooldown"
     | "verification.completed"
-    | "watchdog.alert";
+    | "watchdog.alert"
+    | "hook.blocked";
   taskId?: string;
   runId?: string;
   driverId?: string;
