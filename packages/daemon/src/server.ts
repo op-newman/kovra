@@ -115,6 +115,10 @@ export class KovraDaemonServer {
         serveStaticFile(res, join(WEB_DIR, "app.js"), "application/javascript; charset=utf-8");
         return;
       }
+      if (method === "GET" && path === "/markdown.js") {
+        serveStaticFile(res, join(WEB_DIR, "markdown.js"), "application/javascript; charset=utf-8");
+        return;
+      }
 
       if (method === "GET" && path === "/health") {
         sendJson(res, 200, {

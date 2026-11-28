@@ -664,10 +664,13 @@ test("KovraSuperBrain asynchronously dispatches workers, wakes up on completion,
       // Static Web UI assets served cleanly
       const htmlRes = await fetch(`${url}/`);
       assert.equal(htmlRes.status, 200);
-      assert.match(await htmlRes.text(), /KOVRA/);
+      assert.match(await htmlRes.text(), /Kovra/i);
 
       const jsRes = await fetch(`${url}/app.js`);
       assert.equal(jsRes.status, 200);
+
+      const mdRes = await fetch(`${url}/markdown.js`);
+      assert.equal(mdRes.status, 200);
 
       // Chat with Super Brain via HTTP API
       const chatRes = await fetch(`${url}/brain/chat`, {
