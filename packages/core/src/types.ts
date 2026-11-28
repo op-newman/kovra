@@ -1,9 +1,11 @@
 export type TaskStatus =
   | "PENDING"
+  | "BLOCKED"
   | "RUNNING"
   | "HANDING_OFF"
   | "WAITING_APPROVAL"
   | "VERIFYING"
+  | "INTEGRATING"
   | "READY_FOR_HUMAN"
   | "DONE"
   | "CANCELLED"
@@ -173,6 +175,14 @@ export interface TaskLedger {
   status: TaskStatus;
   activeRunId?: string;
   activeDriverId?: string;
+  parentTaskId?: string;
+  dagKey?: string;
+  dependsOn?: string[];
+  preferredDriverId?: string;
+  preferredRole?: AgentRole;
+  maxParallel?: number;
+  integratedAt?: number;
+  integrationCommit?: string;
   routingPolicy: RoutingPolicy;
   budget: TaskBudget;
   decisions: TaskDecision[];
@@ -269,6 +279,17 @@ export interface MergeResult {
   error?: string;
 }
 
+export interface BranchIntegrationResult {
+  ok: boolean;
+  mergedCommit?: string;
+  sourceBranch: string;
+  targetBranch: string;
+  conflict?: boolean;
+  conflictedFiles?: string[];
+  cleanedUpSource?: boolean;
+  error?: string;
+}
+
 export interface WorkspaceAdapter {
   prepareWorktree(repoPath: string, taskId: string, baseBranch?: string): Promise<{
     worktreePath: string;
@@ -288,6 +309,26 @@ export interface WorkspaceAdapter {
     commitMessage: string;
     cleanupAfterMerge?: boolean;
   }): Promise<MergeResult>;
+  integrateBranchIntoWorktree(options: {
+    repoPath: string;
+    sourceWorktreePath: string;
+    sourceBranch: string;
+    targetWorktreePath: string;
+    targetBranch: string;
+    commitMessage: string;
+    keepConflictState?: boolean;
+    cleanupSourceWorktree?: boolean;
+  }): Promise<BranchIntegrationResult>;
+  finalizeMergeInWorktree(
+    worktreePath: string,
+    commitMessage: string,
+  ): Promise<{
+    ok: boolean;
+    mergedCommit?: string;
+    remainingConflicts?: string[];
+    error?: string;
+  }>;
+  abortMergeInWorktree(worktreePath: string): Promise<void>;
   removeWorktree(repoPath: string, worktreePath: string, branchName?: string): Promise<void>;
 }
 
@@ -308,6 +349,13 @@ export interface KovraSystemEvent {
     | "task.cancelled"
     | "task.recovered"
     | "task.merged"
+    | "dag.created"
+    | "dag.node_unblocked"
+    | "dag.node_integrated"
+    | "dag.merge_conflict"
+    | "dag.conflict_resolved"
+    | "dag.completed"
+    | "dag.failed"
     | "run.started"
     | "run.event"
     | "run.finished"

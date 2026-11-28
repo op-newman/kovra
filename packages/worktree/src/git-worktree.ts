@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import type {
+  BranchIntegrationResult,
   MergeResult,
   VerificationResult,
   WorkspaceAdapter,
@@ -170,8 +171,37 @@ export class GitWorktreeManager implements WorkspaceAdapter {
       }
     }
 
-    const combinedStat = [statRes.stdout.trim(), ...untrackedStatLines].filter(Boolean).join("\n");
-    const rawDiff = [diffRes.stdout.trim(), ...untrackedDiffs].filter(Boolean).join("\n\n");
+    let combinedStat = [statRes.stdout.trim(), ...untrackedStatLines].filter(Boolean).join("\n");
+    let rawDiff = [diffRes.stdout.trim(), ...untrackedDiffs].filter(Boolean).join("\n\n");
+
+    // If working tree is clean on a kovra/* branch (e.g. integrated DAG parent with committed child merges),
+    // compute the cumulative diff against main/master merge-base so reviewers see the full integrated work.
+    if (!rawDiff && branchName.startsWith("kovra/")) {
+      for (const candidate of ["main", "master"]) {
+        const baseRes = await runGit(absPath, ["merge-base", "HEAD", candidate]);
+        if (baseRes.ok && baseRes.stdout.trim()) {
+          const baseSha = baseRes.stdout.trim();
+          const headFull = await runGit(absPath, ["rev-parse", "HEAD"]);
+          if (headFull.ok && headFull.stdout.trim() !== baseSha) {
+            const [bStat, bDiff, bNames] = await Promise.all([
+              runGit(absPath, ["diff", "--stat", `${baseSha}..HEAD`]),
+              runGit(absPath, ["diff", `${baseSha}..HEAD`]),
+              runGit(absPath, ["diff", "--name-only", `${baseSha}..HEAD`]),
+            ]);
+            combinedStat = bStat.stdout.trim();
+            rawDiff = bDiff.stdout.trim();
+            for (const f of bNames.stdout
+              .split(/\r?\n/)
+              .map((s) => s.trim())
+              .filter(Boolean)) {
+              if (!changedFiles.includes(f)) changedFiles.push(f);
+            }
+          }
+          break;
+        }
+      }
+    }
+
     const diffExcerpt =
       rawDiff.length > this.maxDiffChars
         ? `${rawDiff.slice(0, this.maxDiffChars)}\n... (truncated ${rawDiff.length - this.maxDiffChars} chars)`
@@ -391,6 +421,242 @@ export class GitWorktreeManager implements WorkspaceAdapter {
       targetBranch,
       cleanedUp,
     };
+  }
+
+  async integrateBranchIntoWorktree(options: {
+    repoPath: string;
+    sourceWorktreePath: string;
+    sourceBranch: string;
+    targetWorktreePath: string;
+    targetBranch: string;
+    commitMessage: string;
+    keepConflictState?: boolean;
+    cleanupSourceWorktree?: boolean;
+  }): Promise<BranchIntegrationResult> {
+    const absRepo = resolve(options.repoPath);
+    const absSource = resolve(options.sourceWorktreePath);
+    const absTarget = resolve(options.targetWorktreePath);
+
+    if (!existsSync(absTarget)) {
+      return {
+        ok: false,
+        sourceBranch: options.sourceBranch,
+        targetBranch: options.targetBranch,
+        error: `Target integration worktree does not exist: ${absTarget}`,
+      };
+    }
+
+    // 1. Commit any pending edits inside the child worktree onto its branch.
+    if (existsSync(absSource)) {
+      const srcStatus = await runGit(absSource, ["status", "--porcelain"]);
+      if (srcStatus.stdout.trim().length > 0) {
+        const addRes = await runGit(absSource, ["add", "-A"]);
+        if (!addRes.ok) {
+          return {
+            ok: false,
+            sourceBranch: options.sourceBranch,
+            targetBranch: options.targetBranch,
+            error: `Failed to stage child worktree changes: ${addRes.stderr}`,
+          };
+        }
+        const commitRes = await runGit(absSource, [
+          "-c",
+          "user.name=Kovra",
+          "-c",
+          "user.email=kovra@local",
+          "commit",
+          "-m",
+          options.commitMessage,
+        ]);
+        if (!commitRes.ok && !/nothing to commit/i.test(`${commitRes.stdout}\n${commitRes.stderr}`)) {
+          return {
+            ok: false,
+            sourceBranch: options.sourceBranch,
+            targetBranch: options.targetBranch,
+            error: `Failed to commit child branch ${options.sourceBranch}: ${commitRes.stderr || commitRes.stdout}`,
+          };
+        }
+      }
+    }
+
+    // 2. Ensure target integration worktree is clean (never merge onto a half-resolved merge).
+    const mergeHeadCheck = await runGit(absTarget, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+    if (mergeHeadCheck.ok) {
+      return {
+        ok: false,
+        sourceBranch: options.sourceBranch,
+        targetBranch: options.targetBranch,
+        error: `Target integration worktree (${options.targetBranch}) already has an unresolved merge in progress.`,
+      };
+    }
+
+    const targetStatus = await runGit(absTarget, ["status", "--porcelain"]);
+    if (targetStatus.stdout.trim().length > 0) {
+      await runGit(absTarget, ["add", "-A"]);
+      await runGit(absTarget, [
+        "-c",
+        "user.name=Kovra",
+        "-c",
+        "user.email=kovra@local",
+        "commit",
+        "-m",
+        `kovra: checkpoint integration branch before merging ${options.sourceBranch}`,
+      ]);
+    }
+
+    // 3. Merge child branch into parent integration worktree.
+    const mergeRes = await runGit(absTarget, [
+      "-c",
+      "user.name=Kovra",
+      "-c",
+      "user.email=kovra@local",
+      "merge",
+      "--no-ff",
+      options.sourceBranch,
+      "-m",
+      `Merge ${options.sourceBranch} into ${options.targetBranch}: ${options.commitMessage}`,
+    ]);
+
+    if (!mergeRes.ok) {
+      const unmergedRes = await runGit(absTarget, ["diff", "--name-only", "--diff-filter=U"]);
+      const conflictedFiles = unmergedRes.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const combined = `${mergeRes.stdout}\n${mergeRes.stderr}`.trim();
+      const isConflict =
+        conflictedFiles.length > 0 || /CONFLICT|Automatic merge failed/i.test(combined);
+
+      if (!isConflict || !options.keepConflictState) {
+        await runGit(absTarget, ["merge", "--abort"]);
+      }
+
+      return {
+        ok: false,
+        sourceBranch: options.sourceBranch,
+        targetBranch: options.targetBranch,
+        conflict: isConflict,
+        conflictedFiles,
+        error: isConflict
+          ? `Merge conflict integrating ${options.sourceBranch} into ${options.targetBranch}: ${conflictedFiles.join(", ") || combined.slice(0, 400)}`
+          : `Git merge failed: ${combined.slice(0, 500)}`,
+      };
+    }
+
+    const headAfter = await runGit(absTarget, ["rev-parse", "--short", "HEAD"]);
+    const mergedCommit = headAfter.ok ? headAfter.stdout.trim() : undefined;
+
+    let cleanedUpSource = false;
+    if (options.cleanupSourceWorktree === true && absSource !== absRepo && absSource !== absTarget) {
+      await this.removeWorktree(absRepo, absSource, options.sourceBranch);
+      cleanedUpSource = true;
+    }
+
+    return {
+      ok: true,
+      mergedCommit,
+      sourceBranch: options.sourceBranch,
+      targetBranch: options.targetBranch,
+      cleanedUpSource,
+    };
+  }
+
+  async finalizeMergeInWorktree(
+    worktreePath: string,
+    commitMessage: string,
+  ): Promise<{
+    ok: boolean;
+    mergedCommit?: string;
+    remainingConflicts?: string[];
+    error?: string;
+  }> {
+    const absWt = resolve(worktreePath);
+
+    // 1. Collect all unmerged or modified paths and verify NO conflict markers remain on disk.
+    const [unmergedRes, changedRes] = await Promise.all([
+      runGit(absWt, ["diff", "--name-only", "--diff-filter=U"]),
+      runGit(absWt, ["status", "--porcelain"]),
+    ]);
+    const filesToCheck = new Set<string>();
+    for (const f of unmergedRes.stdout
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .filter(Boolean)) {
+      filesToCheck.add(f);
+    }
+    for (const rawLine of changedRes.stdout.split(/\r?\n/)) {
+      if (!rawLine.trim()) continue;
+      const relPath = rawLine.slice(3).trim();
+      if (relPath) filesToCheck.add(relPath);
+    }
+
+    const markerFiles: string[] = [];
+    for (const relPath of filesToCheck) {
+      const fullPath = join(absWt, relPath);
+      try {
+        const st = statSync(fullPath);
+        if (!st.isFile() || st.size > 512 * 1024) continue;
+        const content = readFileSync(fullPath, "utf8");
+        if (/^(?:<<<<<<<|=======|>>>>>>>)(?:\s|$)/m.test(content)) {
+          markerFiles.push(relPath);
+        }
+      } catch {
+        // ignore deleted/unreadable files
+      }
+    }
+    if (markerFiles.length > 0) {
+      return {
+        ok: false,
+        remainingConflicts: markerFiles,
+        error: `Leftover conflict markers detected in: ${markerFiles.join(", ")}`,
+      };
+    }
+
+    // 2. Stage resolved files (handles workers that resolved conflict markers without running `git add`)
+    //    and complete the merge commit if MERGE_HEAD or pending edits exist.
+    const mergeHead = await runGit(absWt, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+    if (mergeHead.ok || changedRes.stdout.trim().length > 0) {
+      const addRes = await runGit(absWt, ["add", "-A"]);
+      if (!addRes.ok) {
+        return { ok: false, error: `Failed to stage resolved merge files: ${addRes.stderr}` };
+      }
+      // Double-check index has zero remaining unmerged entries after staging.
+      const stillUnmerged = await runGit(absWt, ["diff", "--name-only", "--diff-filter=U"]);
+      const unmergedList = stillUnmerged.stdout
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (unmergedList.length > 0) {
+        return {
+          ok: false,
+          remainingConflicts: unmergedList,
+          error: `Unresolved merge entries remain in index: ${unmergedList.join(", ")}`,
+        };
+      }
+      const commitRes = await runGit(absWt, [
+        "-c",
+        "user.name=Kovra",
+        "-c",
+        "user.email=kovra@local",
+        "commit",
+        "-m",
+        commitMessage,
+      ]);
+      if (!commitRes.ok && !/nothing to commit/i.test(`${commitRes.stdout}\n${commitRes.stderr}`)) {
+        return { ok: false, error: `Failed to finalize merge commit: ${commitRes.stderr || commitRes.stdout}` };
+      }
+    }
+
+    const headAfter = await runGit(absWt, ["rev-parse", "--short", "HEAD"]);
+    return {
+      ok: true,
+      mergedCommit: headAfter.ok ? headAfter.stdout.trim() : undefined,
+    };
+  }
+
+  async abortMergeInWorktree(worktreePath: string): Promise<void> {
+    const absWt = resolve(worktreePath);
+    await runGit(absWt, ["merge", "--abort"]);
   }
 
   async removeWorktree(repoPath: string, worktreePath: string, branchName?: string): Promise<void> {

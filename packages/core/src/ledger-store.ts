@@ -30,6 +30,14 @@ interface TaskRow {
   status: string;
   active_run_id: string | null;
   active_driver_id: string | null;
+  parent_task_id: string | null;
+  dag_key: string | null;
+  depends_on_json: string | null;
+  preferred_driver_id: string | null;
+  preferred_role: string | null;
+  max_parallel: number | null;
+  integrated_at: number | null;
+  integration_commit: string | null;
   routing_policy_json: string;
   budget_json: string;
   created_at: number;
@@ -180,6 +188,14 @@ export class LedgerStore {
         status TEXT NOT NULL,
         active_run_id TEXT,
         active_driver_id TEXT,
+        parent_task_id TEXT,
+        dag_key TEXT,
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        preferred_driver_id TEXT,
+        preferred_role TEXT,
+        max_parallel INTEGER,
+        integrated_at INTEGER,
+        integration_commit TEXT,
         routing_policy_json TEXT NOT NULL,
         budget_json TEXT NOT NULL,
         created_at INTEGER NOT NULL,
@@ -306,6 +322,26 @@ export class LedgerStore {
         created_at INTEGER NOT NULL
       );
     `);
+
+    // Safe forward-compatible migrations for existing .kovra/kovra.db files
+    this.ensureColumn("tasks", "parent_task_id", "TEXT");
+    this.ensureColumn("tasks", "dag_key", "TEXT");
+    this.ensureColumn("tasks", "depends_on_json", "TEXT NOT NULL DEFAULT '[]'");
+    this.ensureColumn("tasks", "preferred_driver_id", "TEXT");
+    this.ensureColumn("tasks", "preferred_role", "TEXT");
+    this.ensureColumn("tasks", "max_parallel", "INTEGER");
+    this.ensureColumn("tasks", "integrated_at", "INTEGER");
+    this.ensureColumn("tasks", "integration_commit", "TEXT");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id);");
+  }
+
+  private ensureColumn(table: string, column: string, definition: string): void {
+    const cols = this.db
+      .prepare(`PRAGMA table_info(${table})`)
+      .all() as unknown as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) {
+      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    }
   }
 
   close(): void {
@@ -322,8 +358,10 @@ export class LedgerStore {
       INSERT INTO tasks (
         id, repo_path, worktree_path, branch_name, goal, acceptance_criteria_json,
         verify_command, status, active_run_id, active_driver_id,
+        parent_task_id, dag_key, depends_on_json, preferred_driver_id, preferred_role,
+        max_parallel, integrated_at, integration_commit,
         routing_policy_json, budget_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       task.id,
@@ -336,6 +374,14 @@ export class LedgerStore {
       task.status,
       task.activeRunId ?? null,
       task.activeDriverId ?? null,
+      task.parentTaskId ?? null,
+      task.dagKey ?? null,
+      JSON.stringify(task.dependsOn ?? []),
+      task.preferredDriverId ?? null,
+      task.preferredRole ?? null,
+      task.maxParallel ?? null,
+      task.integratedAt ?? null,
+      task.integrationCommit ?? null,
       JSON.stringify(task.routingPolicy),
       JSON.stringify(task.budget),
       task.createdAt,
@@ -343,6 +389,7 @@ export class LedgerStore {
     );
     return {
       ...task,
+      dependsOn: task.dependsOn ?? [],
       decisions: [],
       deadEnds: [],
       handoffHistory: [],
@@ -367,12 +414,23 @@ export class LedgerStore {
     return rows.map((row) => this.hydrateTask(row));
   }
 
+  listChildTasks(parentTaskId: string): TaskLedger[] {
+    const rows = this.db
+      .prepare("SELECT * FROM tasks WHERE parent_task_id = ? ORDER BY created_at ASC")
+      .all(parentTaskId) as unknown as TaskRow[];
+    return rows.map((row) => this.hydrateTask(row));
+  }
+
   updateTaskState(
     taskId: string,
     patch: {
       status?: TaskStatus;
       activeRunId?: string | null;
       activeDriverId?: string | null;
+      worktreePath?: string;
+      branchName?: string;
+      integratedAt?: number | null;
+      integrationCommit?: string | null;
       budget?: TaskBudget;
       routingPolicy?: RoutingPolicy;
     },
@@ -386,6 +444,14 @@ export class LedgerStore {
       patch.activeRunId === undefined ? current.activeRunId ?? null : patch.activeRunId;
     const nextActiveDriver =
       patch.activeDriverId === undefined ? current.activeDriverId ?? null : patch.activeDriverId;
+    const nextWorktree = patch.worktreePath ?? current.worktreePath;
+    const nextBranch = patch.branchName ?? current.branchName;
+    const nextIntegratedAt =
+      patch.integratedAt === undefined ? current.integratedAt ?? null : patch.integratedAt;
+    const nextIntegrationCommit =
+      patch.integrationCommit === undefined
+        ? current.integrationCommit ?? null
+        : patch.integrationCommit;
     const nextBudget = patch.budget ?? current.budget;
     const nextPolicy = patch.routingPolicy ?? current.routingPolicy;
 
@@ -393,6 +459,8 @@ export class LedgerStore {
       .prepare(`
         UPDATE tasks
         SET status = ?, active_run_id = ?, active_driver_id = ?,
+            worktree_path = ?, branch_name = ?,
+            integrated_at = ?, integration_commit = ?,
             budget_json = ?, routing_policy_json = ?, updated_at = ?
         WHERE id = ?
       `)
@@ -400,6 +468,10 @@ export class LedgerStore {
         nextStatus,
         nextActiveRun,
         nextActiveDriver,
+        nextWorktree,
+        nextBranch,
+        nextIntegratedAt,
+        nextIntegrationCommit,
         JSON.stringify(nextBudget),
         JSON.stringify(nextPolicy),
         Date.now(),
@@ -514,7 +586,7 @@ export class LedgerStore {
     const staleTasks = this.db
       .prepare(`
         SELECT id FROM tasks
-        WHERE status IN ('RUNNING', 'VERIFYING', 'HANDING_OFF')
+        WHERE status IN ('RUNNING', 'VERIFYING', 'HANDING_OFF', 'INTEGRATING')
       `)
       .all() as unknown as Array<{ id: string }>;
 
@@ -953,6 +1025,14 @@ export class LedgerStore {
       status: row.status as TaskStatus,
       activeRunId: row.active_run_id ?? undefined,
       activeDriverId: row.active_driver_id ?? undefined,
+      parentTaskId: row.parent_task_id ?? undefined,
+      dagKey: row.dag_key ?? undefined,
+      dependsOn: row.depends_on_json ? (JSON.parse(row.depends_on_json) as string[]) : [],
+      preferredDriverId: row.preferred_driver_id ?? undefined,
+      preferredRole: (row.preferred_role ?? undefined) as TaskLedger["preferredRole"],
+      maxParallel: row.max_parallel ?? undefined,
+      integratedAt: row.integrated_at ?? undefined,
+      integrationCommit: row.integration_commit ?? undefined,
       routingPolicy: JSON.parse(row.routing_policy_json) as RoutingPolicy,
       budget: JSON.parse(row.budget_json) as TaskBudget,
       decisions,

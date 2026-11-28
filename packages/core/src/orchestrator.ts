@@ -1,4 +1,10 @@
 import { randomUUID } from "node:crypto";
+import {
+  KovraDagScheduler,
+  type CreateTaskDagInput,
+  type DagExecutionResult,
+  type DagSnapshot,
+} from "./dag-scheduler.ts";
 import { EventBus } from "./event-bus.ts";
 import {
   HandoffCompiler,
@@ -95,6 +101,7 @@ export class KovraOrchestrator {
   readonly bus: EventBus;
   readonly handoffCompiler: HandoffCompiler;
   readonly config: KovraConfig;
+  readonly dag: KovraDagScheduler;
 
   private readonly activeAbortControllers = new Map<
     string,
@@ -115,6 +122,19 @@ export class KovraOrchestrator {
     this.bus = deps.bus ?? new EventBus();
     this.handoffCompiler = deps.handoffCompiler ?? new HandoffCompiler();
     this.config = deps.config;
+    this.dag = new KovraDagScheduler(this);
+  }
+
+  async createTaskDag(input: CreateTaskDagInput): Promise<DagSnapshot> {
+    return this.dag.createDag(input);
+  }
+
+  async runTaskDag(parentTaskId: string): Promise<DagExecutionResult> {
+    return this.dag.runDag(parentTaskId);
+  }
+
+  getDagSnapshot(parentTaskId: string): DagSnapshot {
+    return this.dag.getDagSnapshot(parentTaskId);
   }
 
   async createTask(input: CreateTaskInput): Promise<TaskLedger> {
@@ -382,13 +402,33 @@ export class KovraOrchestrator {
       data: { reason },
     });
 
+    // If this is a DAG parent task, cascade cancellation to any non-terminal child tasks.
+    const children = this.ledger.listChildTasks(taskId);
+    for (const child of children) {
+      if (
+        child.status === "RUNNING" ||
+        child.status === "VERIFYING" ||
+        child.status === "HANDING_OFF" ||
+        child.status === "PENDING" ||
+        child.status === "BLOCKED" ||
+        child.status === "INTEGRATING"
+      ) {
+        await this.cancelTask(child.id, `Parent DAG ${taskId} cancelled: ${reason}`);
+      }
+    }
+
     return this.requireTask(taskId);
   }
 
   async cancelAll(reason = "Emergency stop all tasks"): Promise<string[]> {
     const ids = new Set<string>(this.activeAbortControllers.keys());
     for (const task of this.ledger.listTasks(50)) {
-      if (task.status === "RUNNING" || task.status === "VERIFYING" || task.status === "HANDING_OFF") {
+      if (
+        task.status === "RUNNING" ||
+        task.status === "VERIFYING" ||
+        task.status === "HANDING_OFF" ||
+        task.status === "INTEGRATING"
+      ) {
         ids.add(task.id);
       }
     }
@@ -409,9 +449,20 @@ export class KovraOrchestrator {
       this.activeAbortControllers.has(taskId) ||
       task.status === "RUNNING" ||
       task.status === "VERIFYING" ||
-      task.status === "HANDING_OFF"
+      task.status === "HANDING_OFF" ||
+      task.status === "INTEGRATING"
     ) {
       throw new Error(`Cannot merge active task ${taskId} (status=${task.status}); stop or wait for it first.`);
+    }
+
+    if (!options.force) {
+      const children = this.ledger.listChildTasks(taskId);
+      const pendingChildren = children.filter((c) => !(c.status === "DONE" && Boolean(c.integratedAt)));
+      if (pendingChildren.length > 0) {
+        throw new Error(
+          `Cannot merge DAG parent ${taskId}: ${pendingChildren.length}/${children.length} subtasks are not yet integrated (${pendingChildren.map((c) => `${c.dagKey ?? c.id}:${c.status}`).join(", ")}).`,
+        );
+      }
     }
 
     if (!options.force && task.verifyCommand) {

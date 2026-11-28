@@ -5,6 +5,7 @@ export * from "./handoff-compiler.ts";
 export * from "./watchdog.ts";
 export * from "./router.ts";
 export * from "./orchestrator.ts";
+export * from "./dag-scheduler.ts";
 export * from "./super-router.ts";
 export * from "./openai-client.ts";
 export * from "./super-brain.ts";

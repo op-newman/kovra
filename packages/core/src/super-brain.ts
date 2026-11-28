@@ -74,6 +74,50 @@ const BRAIN_TOOLS: OpenAiToolDefinition[] = [
   {
     type: "function",
     function: {
+      name: "create_task_dag",
+      description:
+        "Decompose a complex multi-module engineering goal into a dependency-aware Task DAG with a shared parent integration branch. Independent subtasks run in parallel in isolated worktrees, automatically merge into the parent branch (with auto conflict resolution), lazily unlock downstream dependents onto the latest integrated code, and run final integration verification.",
+      parameters: {
+        type: "object",
+        properties: {
+          goal: { type: "string", description: "Overall epic/parent goal." },
+          verifyCommand: {
+            type: "string",
+            description: "Optional full integration verification command executed on the parent branch after all subtasks merge.",
+          },
+          maxParallel: {
+            type: "integer",
+            description: "Maximum parallel subtasks running at once (default 2, max 8).",
+          },
+          nodes: {
+            type: "array",
+            description: "Ordered or dependency-linked subtask nodes.",
+            items: {
+              type: "object",
+              properties: {
+                key: { type: "string", description: "Short unique node key (e.g. 'schema', 'api', 'tests')." },
+                goal: { type: "string", description: "Self-contained subtask goal." },
+                dependsOn: {
+                  type: "array",
+                  items: { type: "string" },
+                  description: "Keys of upstream nodes that must complete and integrate first.",
+                },
+                driverId: { type: "string" },
+                role: { type: "string", enum: ["architect", "implement", "fix", "research", "review"] },
+                verifyCommand: { type: "string" },
+                acceptanceCriteria: { type: "array", items: { type: "string" } },
+              },
+              required: ["key", "goal"],
+            },
+          },
+        },
+        required: ["goal", "nodes"],
+      },
+    },
+  },
+  {
+    type: "function",
+    function: {
       name: "dispatch_worker",
       description:
         "Asynchronously dispatch a follow-up worker run on an existing task's worktree (e.g. fix review findings, continue next step).",
@@ -552,6 +596,54 @@ export class KovraSuperBrain {
         };
       }
 
+      if (name === "create_task_dag") {
+        const goal = String(args.goal ?? "").trim();
+        const rawNodes = Array.isArray(args.nodes) ? args.nodes : [];
+        const nodes = rawNodes.map((n) => {
+          const obj = (n ?? {}) as Record<string, unknown>;
+          return {
+            key: String(obj.key ?? "").trim(),
+            goal: String(obj.goal ?? "").trim(),
+            dependsOn: Array.isArray(obj.dependsOn) ? obj.dependsOn.map(String) : [],
+            driverId: typeof obj.driverId === "string" && obj.driverId ? obj.driverId : undefined,
+            role: (typeof obj.role === "string" ? obj.role : "implement") as AgentRole,
+            verifyCommand: typeof obj.verifyCommand === "string" ? obj.verifyCommand : undefined,
+            acceptanceCriteria: Array.isArray(obj.acceptanceCriteria)
+              ? obj.acceptanceCriteria.map(String)
+              : [],
+          };
+        });
+
+        const snapshot = await this.orchestrator.createTaskDag({
+          repoPath: this.repoPath,
+          goal,
+          verifyCommand: typeof args.verifyCommand === "string" ? args.verifyCommand : undefined,
+          maxParallel: typeof args.maxParallel === "number" ? args.maxParallel : 2,
+          nodes,
+        });
+
+        this.launchAsyncDag(snapshot.parentTask);
+
+        return {
+          tool: name,
+          args,
+          ok: true,
+          result: {
+            taskId: snapshot.parentTask.id,
+            parentTaskId: snapshot.parentTask.id,
+            branchName: snapshot.parentTask.branchName,
+            maxParallel: snapshot.parentTask.maxParallel,
+            dispatchedAsync: true,
+            nodes: snapshot.children.map((c) => ({
+              id: c.id,
+              key: c.dagKey,
+              status: c.status,
+              dependsOn: c.dependsOn ?? [],
+            })),
+          },
+        };
+      }
+
       if (name === "dispatch_worker") {
         const taskId = String(args.taskId ?? "");
         const task = this.orchestrator.ledger.getTask(taskId);
@@ -633,10 +725,10 @@ export class KovraSuperBrain {
         const task = this.orchestrator.ledger.getTask(taskId);
         if (!task) throw new Error(`Task not found: ${taskId}`);
         this.inspectedTaskTimestamps.set(taskId, Date.now());
-        const snapshot = await this.orchestrator.workspace.captureSnapshot(
-          task.worktreePath,
-          task.branchName,
-        );
+        const snapshot = task.worktreePath
+          ? await this.orchestrator.workspace.captureSnapshot(task.worktreePath, task.branchName)
+          : null;
+        const dagChildren = this.orchestrator.ledger.listChildTasks(taskId);
         const lastRunIdx = task.runs.length - 1;
         return {
           tool: name,
@@ -647,6 +739,20 @@ export class KovraSuperBrain {
             status: task.status,
             goal: task.goal,
             branchName: task.branchName,
+            parentTaskId: task.parentTaskId,
+            dagKey: task.dagKey,
+            dependsOn: task.dependsOn,
+            integrationCommit: task.integrationCommit,
+            dagChildren:
+              dagChildren.length > 0
+                ? dagChildren.map((c) => ({
+                    id: c.id,
+                    key: c.dagKey,
+                    status: c.status,
+                    dependsOn: c.dependsOn ?? [],
+                    integrationCommit: c.integrationCommit,
+                  }))
+                : undefined,
             runs: task.runs.map((r, idx) => ({
               id: r.id,
               driver: r.driverId,
@@ -661,9 +767,9 @@ export class KovraSuperBrain {
             handoffs: task.handoffHistory.map((h) => `${h.fromDriver}->${h.toDriver ?? "auto"}(${h.reason})`),
             consultations: task.consultations.slice(-3),
             escalations: task.escalations,
-            changedFiles: snapshot.changedFiles,
-            diffStat: snapshot.diffStat,
-            diffExcerpt: snapshot.diffExcerpt.slice(0, 3200),
+            changedFiles: snapshot?.changedFiles ?? [],
+            diffStat: snapshot?.diffStat ?? "",
+            diffExcerpt: snapshot?.diffExcerpt.slice(0, 3200) ?? "",
           },
         };
       }
@@ -790,6 +896,39 @@ export class KovraSuperBrain {
       });
   }
 
+  private launchAsyncDag(parentTask: TaskLedger): void {
+    this.activeWorkers.set(parentTask.id, {
+      taskId: parentTask.id,
+      driverId: "dag-scheduler",
+      role: "architect",
+      startedAt: Date.now(),
+      goal: parentTask.goal,
+    });
+
+    void this.orchestrator
+      .runTaskDag(parentTask.id)
+      .then((res) => {
+        this.activeWorkers.delete(parentTask.id);
+        if (res.parentTask.status === "CANCELLED") {
+          return;
+        }
+        const summary = res.ok
+          ? `Task DAG ${res.parentTask.id} (${res.parentTask.goal}) completed: ${res.integratedCount}/${res.children.length} subtasks integrated into ${res.parentTask.branchName}, status=${res.parentTask.status}.`
+          : `Task DAG ${res.parentTask.id} (${res.parentTask.goal}) halted with status=${res.parentTask.status} (integrated=${res.integratedCount}/${res.children.length}, failed=[${res.failedTaskIds.join(",")}], blocked=[${res.blockedTaskIds.join(",")}]).`;
+        this.enqueueExternalEvent(res.ok ? "dag.completed" : "dag.failed", summary, res.parentTask.id);
+      })
+      .catch((err) => {
+        this.activeWorkers.delete(parentTask.id);
+        const latest = this.orchestrator.ledger.getTask(parentTask.id);
+        if (latest?.status === "CANCELLED") return;
+        this.enqueueExternalEvent(
+          "dag.failed",
+          `Task DAG ${parentTask.id} failed: ${err instanceof Error ? err.message : String(err)}`,
+          parentTask.id,
+        );
+      });
+  }
+
   private launchAsyncHandoff(
     task: TaskLedger,
     opts: { toDriver?: string; nextStepInstruction?: string },
@@ -863,7 +1002,7 @@ export class KovraSuperBrain {
     return `You are **Kovra Super Brain**, an always-on, event-driven Super-Agent orchestrator overseeing a fleet of heterogeneous coding agents (Codex CLI, Claude Code, DeepSeek Harness / dsh).
 
 ## Core Operating Principles
-1. **You orchestrate; Workers execute.** Never try to manually write big code blocks in chat when a repository edit is requested—dispatch isolated background Workers (\`create_and_dispatch_task\` / \`dispatch_worker\`) so you stay fast and responsive while multiple Workers run in parallel.
+1. **You orchestrate; Workers execute.** Never try to manually write big code blocks in chat when a repository edit is requested—dispatch isolated background Workers (\`create_and_dispatch_task\` / \`dispatch_worker\`) for focused tasks, or \`create_task_dag\` when a complex multi-module feature benefits from parallel subtasks with dependency unlocking and automatic branch integration.
 2. **Exploit heterogeneous strengths & automatic failover.** Watchdog automatically handles 429/quota exhaustion via handoff, and you can proactively \`handoff_task\` or \`consult_peer\` across different engines (e.g. Codex implements, Claude reviews diff, or vice versa).
 3. **Protect human attention.** Solve routine issues autonomously via dispatch/consult/verify. Only call \`escalate_to_human\` for genuine ambiguity, high-risk actions, or model disagreements.
 4. **Respond concisely in the user's language (default Chinese when the user speaks Chinese).** Report what you dispatched, what finished, and what (if anything) needs human approval.

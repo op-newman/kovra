@@ -3,7 +3,12 @@ import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { OpenAiCompatibleClient, type KovraSystemEvent } from "../../core/src/index.ts";
+import {
+  DagValidationError,
+  OpenAiCompatibleClient,
+  type AgentRole,
+  type KovraSystemEvent,
+} from "../../core/src/index.ts";
 import type { KovraRuntime } from "./config.ts";
 
 export interface DaemonServerOptions {
@@ -351,6 +356,71 @@ export class KovraDaemonServer {
         return;
       }
 
+      // === Task DAGs (Multi-Task Dependency Graphs & Sub-branch Integration) ===
+      if (method === "POST" && path === "/dags") {
+        const body = await readJsonBody(req);
+        if (typeof body.goal !== "string" || !body.goal.trim()) {
+          sendJson(res, 400, { error: "Field 'goal' is required" });
+          return;
+        }
+        if (!Array.isArray(body.nodes) || body.nodes.length === 0) {
+          sendJson(res, 400, { error: "Field 'nodes' must be a non-empty array" });
+          return;
+        }
+        const nodes = body.nodes.map((n) => {
+          const obj = (n ?? {}) as Record<string, unknown>;
+          return {
+            key: String(obj.key ?? "").trim(),
+            goal: String(obj.goal ?? "").trim(),
+            dependsOn: Array.isArray(obj.dependsOn) ? obj.dependsOn.map(String) : [],
+            driverId: typeof obj.driverId === "string" && obj.driverId ? obj.driverId : undefined,
+            role: (typeof obj.role === "string" ? obj.role : "implement") as AgentRole,
+            verifyCommand: typeof obj.verifyCommand === "string" ? obj.verifyCommand : undefined,
+            acceptanceCriteria: Array.isArray(obj.acceptanceCriteria)
+              ? obj.acceptanceCriteria.map(String)
+              : [],
+          };
+        });
+        const dag = await this.runtime.orchestrator.createTaskDag({
+          repoPath: typeof body.repoPath === "string" ? body.repoPath : this.runtime.repoPath,
+          goal: body.goal.trim(),
+          verifyCommand: typeof body.verifyCommand === "string" ? body.verifyCommand : undefined,
+          acceptanceCriteria: Array.isArray(body.acceptanceCriteria)
+            ? body.acceptanceCriteria.map(String)
+            : [],
+          baseBranch: typeof body.baseBranch === "string" ? body.baseBranch : undefined,
+          maxParallel: typeof body.maxParallel === "number" ? body.maxParallel : 2,
+          nodes,
+        });
+        if (body.autoRun === true) {
+          void this.runtime.orchestrator.runTaskDag(dag.parentTask.id).catch(() => {});
+        }
+        sendJson(res, 201, { dag });
+        return;
+      }
+
+      const dagGetMatch = /^\/dags\/([^/]+)$/.exec(path);
+      if (method === "GET" && dagGetMatch) {
+        const parentTaskId = decodeURIComponent(dagGetMatch[1]);
+        const dag = this.runtime.orchestrator.getDagSnapshot(parentTaskId);
+        sendJson(res, 200, { dag });
+        return;
+      }
+
+      const dagRunMatch = /^\/dags\/([^/]+)\/run$/.exec(path);
+      if (method === "POST" && dagRunMatch) {
+        const parentTaskId = decodeURIComponent(dagRunMatch[1]);
+        const body = await readJsonBody(req);
+        if (body.async === true) {
+          void this.runtime.orchestrator.runTaskDag(parentTaskId).catch(() => {});
+          sendJson(res, 202, { accepted: true, parentTaskId });
+          return;
+        }
+        const result = await this.runtime.orchestrator.runTaskDag(parentTaskId);
+        sendJson(res, 200, { result });
+        return;
+      }
+
       // === Tasks ===
       if (method === "GET" && path === "/tasks") {
         const tasks = this.runtime.ledger.listTasks(50);
@@ -412,11 +482,18 @@ export class KovraDaemonServer {
           sendJson(res, 404, { error: `Task not found: ${taskId}` });
           return;
         }
-        if (task.status === "RUNNING" || task.status === "VERIFYING" || task.status === "HANDING_OFF") {
+        if (
+          task.status === "RUNNING" ||
+          task.status === "VERIFYING" ||
+          task.status === "HANDING_OFF" ||
+          task.status === "INTEGRATING"
+        ) {
           sendJson(res, 409, { error: `Cannot clean up active task ${taskId}; stop it first.` });
           return;
         }
-        await this.runtime.workspace.removeWorktree(task.repoPath, task.worktreePath, task.branchName);
+        if (task.worktreePath) {
+          await this.runtime.workspace.removeWorktree(task.repoPath, task.worktreePath, task.branchName);
+        }
         sendJson(res, 200, { ok: true, taskId, removedWorktree: task.worktreePath, removedBranch: task.branchName });
         return;
       }
@@ -454,6 +531,14 @@ export class KovraDaemonServer {
         const task = this.runtime.ledger.getTask(decodeURIComponent(diffMatch[1]));
         if (!task) {
           sendJson(res, 404, { error: "Task not found" });
+          return;
+        }
+        if (!task.worktreePath) {
+          sendJson(res, 200, {
+            taskId: task.id,
+            snapshot: null,
+            reason: "Worktree not yet provisioned (waiting on upstream DAG dependencies)",
+          });
           return;
         }
         const snapshot = await this.runtime.workspace.captureSnapshot(
@@ -627,12 +712,17 @@ export class KovraDaemonServer {
 
       sendJson(res, 404, { error: `Route not found: ${method} ${path}` });
     } catch (err) {
-      if (err instanceof HttpBadRequestError) {
+      if (err instanceof HttpBadRequestError || err instanceof DagValidationError) {
         sendJson(res, 400, { error: err.message });
         return;
       }
       const message = err instanceof Error ? err.message : String(err);
-      if (/^Task not found\b/i.test(message) || /^Trigger not found\b/i.test(message) || /^No open escalation found\b/i.test(message)) {
+      if (
+        /^Task not found\b/i.test(message) ||
+        /^DAG parent task not found\b/i.test(message) ||
+        /^Trigger not found\b/i.test(message) ||
+        /^No open escalation found\b/i.test(message)
+      ) {
         sendJson(res, 404, { error: message });
         return;
       }
@@ -640,7 +730,11 @@ export class KovraDaemonServer {
         sendJson(res, 401, { error: message });
         return;
       }
-      if (/^Cannot merge active task\b/i.test(message) || /^Merge blocked by verification gate\b/i.test(message)) {
+      if (
+        /^Cannot merge active task\b/i.test(message) ||
+        /^Cannot merge DAG parent\b/i.test(message) ||
+        /^Merge blocked by verification gate\b/i.test(message)
+      ) {
         sendJson(res, 409, { error: message });
         return;
       }

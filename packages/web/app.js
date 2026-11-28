@@ -95,25 +95,32 @@ function fmtTokens(n) {
 }
 
 function isTaskActive(t) {
-  return t.status === "RUNNING" || t.status === "VERIFYING" || t.status === "HANDING_OFF";
+  return (
+    t.status === "RUNNING" ||
+    t.status === "VERIFYING" ||
+    t.status === "HANDING_OFF" ||
+    t.status === "INTEGRATING"
+  );
 }
 
 function statusTagClass(status) {
   if (status === "READY_FOR_HUMAN" || status === "DONE" || status === "COMPLETED") return "tag-ok";
   if (status === "FAILED" || status === "CANCELLED" || status === "FAILED_QUOTA" || status === "FAILED_ERROR" || status === "INTERRUPTED") return "tag-err";
-  if (status === "RUNNING" || status === "VERIFYING" || status === "HANDING_OFF") return "tag-info";
+  if (status === "RUNNING" || status === "VERIFYING" || status === "HANDING_OFF" || status === "INTEGRATING") return "tag-info";
   return "tag-warn";
 }
 
 function statusLabel(status) {
   const map = {
     PENDING: "待执行",
+    BLOCKED: "等待依赖",
     RUNNING: "运行中",
     HANDING_OFF: "接力中",
     VERIFYING: "验证中",
+    INTEGRATING: "合流集成中",
     WAITING_APPROVAL: "待你拍板",
     READY_FOR_HUMAN: "待验收",
-    DONE: "已合并",
+    DONE: "已完成",
     CANCELLED: "已停止",
     FAILED: "失败",
     COMPLETED: "已完成",
@@ -1217,6 +1224,13 @@ function connectSse() {
     "task.cancelled",
     "task.recovered",
     "task.merged",
+    "dag.created",
+    "dag.node_unblocked",
+    "dag.node_integrated",
+    "dag.merge_conflict",
+    "dag.conflict_resolved",
+    "dag.completed",
+    "dag.failed",
     "run.started",
     "run.finished",
     "handoff.triggered",
