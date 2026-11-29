@@ -254,6 +254,18 @@ rl.on("line", (line) => {
         "review role must pass role-tiered effort='medium' in turn/start",
       );
 
+      // 2c. Read-only consult on Task 1 MUST use an isolated ephemeral thread and NOT overwrite Task 1's cached warm thread!
+      const consultRec = await runtime.orchestrator.consult(task1.id, {
+        driverId: "codex",
+        question: "Read-only audit check",
+      });
+      assert.ok(consultRec.answer.length > 0);
+      assert.equal(
+        appClient.getCachedThreadId(task1.id),
+        cachedThread1,
+        "Read-only consult must NOT overwrite or reuse Task 1's cached writable thread",
+      );
+
       // 3. Interrupting a hanging turn on Task 3 cancels only that turn while keeping app-server alive!
       const task3 = await runtime.orchestrator.createTask({ repoPath: repoDir, goal: "WAIT_FOREVER task" });
       const p3 = runtime.orchestrator.runTask(task3.id, { driverId: "codex" });

@@ -1094,9 +1094,10 @@ function renderThreadView() {
   ];
   const visualFiles = allSnapFiles.filter(isVisualAssetPath);
   if (visualFiles.length > 0 && task.worktreePath) {
+    const cacheVer = task.updatedAt || task.createdAt || 1;
     html.push(`<div class="inline-artifact-strip">${visualFiles
       .map((relPath) => {
-        const fileUrl = `/tasks/${encodeURIComponent(task.id)}/file?path=${encodeURIComponent(relPath)}&v=${Date.now()}`;
+        const fileUrl = `/tasks/${encodeURIComponent(task.id)}/file?path=${encodeURIComponent(relPath)}&v=${cacheVer}`;
         return `<div class="visual-preview-card">
           <div class="visual-preview-head">
             <strong style="font-family:var(--mono);font-size:12px">${esc(relPath)}</strong>
@@ -1222,7 +1223,7 @@ function renderDiffPanel() {
     .map((f) => {
       const isNew = untracked.includes(f);
       const isActive = state.diffPanelMode === "preview" && state.previewFilePath === f;
-      const icon = isVisualAssetPath(f) ? "🎨 " : f.endsWith(".md") ? "📄 " : "";
+      const icon = isVisualAssetPath(f) ? "🎨 " : /\.html?$/i.test(f) ? "🌐 " : f.endsWith(".md") ? "📄 " : "";
       return `<button type="button" class="diff-file-chip ${isNew ? "is-new" : ""} ${isActive ? "active" : ""}" onclick="window.previewWorkspaceFile(${JSON.stringify(f).replaceAll('"', "&quot;")})" title="点击预览 ${esc(f)}">${icon}${isNew ? "+ " : ""}${esc(f)}</button>`;
     })
     .join("");
@@ -1261,6 +1262,15 @@ function renderDiffPanel() {
       els.diffBody.innerHTML = `<div class="visual-preview-card">
         <div class="visual-preview-head"><strong style="font-family:var(--mono);font-size:12px">${esc(pv.path)}</strong></div>
         <div class="visual-stage dark"><img class="visual-img-full" src="${pv.url}" alt="${esc(pv.path)}" /></div>
+      </div>`;
+    } else if (pv.kind === "html") {
+      els.diffBody.innerHTML = `<div class="visual-preview-card">
+        <div class="visual-preview-head">
+          <strong style="font-family:var(--mono);font-size:12px">${esc(pv.path)}</strong>
+          <a class="btn-xs btn-ok" href="${pv.url}" target="_blank" style="text-decoration:none">新标签全屏体验 ↗</a>
+        </div>
+        <iframe class="html-preview-frame" sandbox="allow-scripts allow-forms allow-modals" src="${pv.url}" title="${esc(pv.path)}"></iframe>
+        <details class="step-group"><summary>▸ 查看 HTML 源码</summary><pre class="diff-pre" style="margin:6px">${esc(pv.text || "")}</pre></details>
       </div>`;
     } else if (pv.kind === "md") {
       els.diffBody.innerHTML = `<div class="preview-md-card">${renderMarkdown(pv.text || "")}</div>`;
@@ -1323,6 +1333,11 @@ window.previewWorkspaceFile = async (relPath) => {
       state.previewContent = { path: relPath, kind: "svg", text, url };
     } else if (/\.(png|jpe?g|webp|gif)$/.test(lower)) {
       state.previewContent = { path: relPath, kind: "image", url };
+    } else if (/\.html?$/.test(lower)) {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      state.previewContent = { path: relPath, kind: "html", text, url };
     } else {
       const res = await fetch(url);
       if (!res.ok) throw new Error(`HTTP ${res.status}`);

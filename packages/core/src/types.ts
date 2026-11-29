@@ -461,6 +461,7 @@ export interface WorkspaceAdapter {
     checkpointRef: string,
   ): Promise<{ ok: boolean; error?: string }>;
   removeWorktree(repoPath: string, worktreePath: string, branchName?: string): Promise<void>;
+  pruneOrphanWorktreeDirs?(repoPath: string): Promise<string[]>;
 }
 
 export interface StoredEvent {

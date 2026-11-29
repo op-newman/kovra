@@ -162,21 +162,28 @@ export class CodexAppServerClient {
     const model = input.model ?? options.defaultModel ?? null;
     const effort = input.reasoningEffort ?? options.defaultEffort ?? null;
 
-    let threadId = options.reuseWarmThread ? this.threadByTaskId.get(input.taskId) : undefined;
+    // Never reuse or overwrite a cached task thread for read-only consultations (`cns_*` / read-only)
+    // or while another turn is actively running on that thread (prevents concurrent turn collision & sandbox leakage).
+    const isEphemeralConsult = input.runId.startsWith("cns_") || input.permissionMode === "read-only";
+    const cachedThreadId =
+      options.reuseWarmThread && !isEphemeralConsult ? this.threadByTaskId.get(input.taskId) : undefined;
+    let threadId = cachedThreadId && !this.turnsByThread.has(cachedThreadId) ? cachedThreadId : undefined;
     if (!threadId) {
       const threadRes = (await this.request("thread/start", {
         cwd: input.worktreePath,
         model,
         sandbox,
         approvalPolicy,
-        ephemeral: false,
+        ephemeral: isEphemeralConsult,
       })) as { thread?: { id?: string }; model?: string };
 
       threadId = threadRes?.thread?.id;
       if (!threadId) {
         throw new Error(`codex app-server thread/start did not return thread.id`);
       }
-      this.threadByTaskId.set(input.taskId, threadId);
+      if (!isEphemeralConsult) {
+        this.threadByTaskId.set(input.taskId, threadId);
+      }
     }
 
     const queue = new AsyncEventQueue<NormalizedAgentEvent>();

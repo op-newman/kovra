@@ -510,6 +510,8 @@ export class KovraDagScheduler {
         status: "DONE",
         activeRunId: null,
         activeDriverId: null,
+        worktreePath: res.cleanedUpSource ? "" : child.worktreePath,
+        workspacePort: res.cleanedUpSource ? null : (child.workspacePort ?? null),
         integratedAt: Date.now(),
         integrationCommit: res.mergedCommit ?? null,
       });
@@ -564,6 +566,8 @@ export class KovraDagScheduler {
         status: "DONE",
         activeRunId: null,
         activeDriverId: null,
+        worktreePath: "",
+        workspacePort: null,
         integratedAt: Date.now(),
         integrationCommit: resolved.mergedCommit ?? null,
       });

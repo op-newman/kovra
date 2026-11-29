@@ -292,9 +292,26 @@ test("Workspace v2: .worktreeinclude + .kovra/workspace.json bootstrap (symlinks
       const sharedWs = wsBody.isolated.find((w) => w.worktreePath === task.worktreePath);
       assert.ok(sharedWs && sharedWs.tasks.length === 2, "Reused workspace must group both tasks together");
 
-      // 7. Archive hook fires on worktree cleanup
-      await runtime.workspace.removeWorktree(repoDir, task2.worktreePath, task2.branchName);
+      // 7. Archive hook fires on worktree cleanup via HTTP /cleanup AND clears ledger worktreePath + workspacePort
+      const cleanupRes = await fetch(`${url}/tasks/${task2.id}/cleanup`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: "{}",
+      });
+      assert.equal(cleanupRes.status, 200);
       assert.equal(readFileSync(join(repoDir, "archive_ran.txt"), "utf8"), "4552");
+      const cleanedTask2 = runtime.ledger.getTask(task2.id)!;
+      assert.equal(cleanedTask2.worktreePath, "", "/cleanup must clear worktreePath in SQLite ledger");
+      assert.equal(cleanedTask2.workspacePort, undefined, "/cleanup must clear workspacePort in SQLite ledger");
+
+      // 8. pruneOrphanWorktreeDirs removes unregistered zombie directories while keeping live worktrees intact
+      const zombieDir = join(dataDir, "worktrees", "task_zombie99");
+      mkdirSync(zombieDir, { recursive: true });
+      writeFileSync(join(zombieDir, "stale.txt"), "orphan\n", "utf8");
+      const pruned = await runtime.workspace.pruneOrphanWorktreeDirs!(repoDir);
+      assert.equal(pruned.includes("task_zombie99"), true);
+      assert.equal(existsSync(zombieDir), false);
+      assert.equal(existsSync(task.worktreePath), true, "Live registered worktree must NOT be pruned");
     } finally {
       await server.stop();
       runtime.close();

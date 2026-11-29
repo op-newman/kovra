@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -1332,5 +1332,44 @@ export class GitWorktreeManager implements WorkspaceAdapter {
         }
       }
     }
+  }
+
+  /**
+   * Removes orphaned leftover directories under `.kovra/worktrees/` that are no longer
+   * registered in `git worktree list` (e.g. after transient Windows handle locks).
+   */
+  async pruneOrphanWorktreeDirs(repoPath: string): Promise<string[]> {
+    const absRepo = resolve(repoPath);
+    const rootDir = this.worktreesRoot ?? join(absRepo, ".kovra", "worktrees");
+    if (!existsSync(rootDir)) return [];
+
+    await runGit(absRepo, ["worktree", "prune"]);
+    const listRes = await runGit(absRepo, ["worktree", "list", "--porcelain"]);
+    if (!listRes.ok) return [];
+
+    const activePaths = new Set<string>();
+    for (const line of listRes.stdout.split(/\r?\n/)) {
+      if (line.startsWith("worktree ")) {
+        const wtPath = resolve(line.slice("worktree ".length).trim());
+        activePaths.add(process.platform === "win32" ? wtPath.toLowerCase() : wtPath);
+      }
+    }
+
+    const removed: string[] = [];
+    for (const entry of readdirSync(rootDir, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const fullPath = resolve(rootDir, entry.name);
+      const key = process.platform === "win32" ? fullPath.toLowerCase() : fullPath;
+      if (activePaths.has(key)) continue;
+      try {
+        rmSync(fullPath, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 });
+        if (!existsSync(fullPath)) {
+          removed.push(entry.name);
+        }
+      } catch {
+        // ignore still-locked directory
+      }
+    }
+    return removed;
   }
 }

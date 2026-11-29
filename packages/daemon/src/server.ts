@@ -38,8 +38,10 @@ export class KovraDaemonServer {
   }
 
   async start(): Promise<{ host: string; port: number; url: string }> {
-    // Reconcile any stale RUNNING / VERIFYING / HANDING_OFF tasks from a previous crash/stop.
+    // Reconcile any stale RUNNING / VERIFYING / HANDING_OFF tasks from a previous crash/stop,
+    // and prune orphaned leftover directories under `.kovra/worktrees/`.
     this.runtime.ledger.reconcileStaleRuns();
+    await this.runtime.workspace.pruneOrphanWorktreeDirs?.(this.runtime.repoPath).catch(() => []);
     await loadWorkspaceHooks(this.runtime.config.dataDir, this.runtime.orchestrator.hooks);
     this.runtime.notifier.start();
     this.runtime.eventEngine.start();
@@ -540,6 +542,10 @@ export class KovraDaemonServer {
         }
         if (task.worktreePath) {
           await this.runtime.workspace.removeWorktree(task.repoPath, task.worktreePath, task.branchName);
+          this.runtime.ledger.updateTaskState(taskId, {
+            worktreePath: "",
+            workspacePort: null,
+          });
         }
         sendJson(res, 200, { ok: true, taskId, removedWorktree: task.worktreePath, removedBranch: task.branchName });
         return;

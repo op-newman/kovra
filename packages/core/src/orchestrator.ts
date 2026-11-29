@@ -830,7 +830,7 @@ export class KovraOrchestrator {
     if (result.ok) {
       this.transitionTaskStatus(taskId, "DONE", null, null);
       if (result.cleanedUp) {
-        this.ledger.updateTaskState(taskId, { workspacePort: null });
+        this.ledger.updateTaskState(taskId, { worktreePath: "", workspacePort: null });
       }
       this.bus.emit({
         type: "task.merged",
@@ -1233,6 +1233,9 @@ export class KovraOrchestrator {
             if (event.summary) {
               answer = event.summary;
             }
+          } else if (event.type === "permission_request") {
+            const allow = event.risk === "low";
+            await driver.respondPermission?.(runId, event.requestId, allow);
           } else if (event.type === "quota_error") {
             quotaFailure = { message: event.rawMessage, retryAfterSec: event.retryAfterSec };
             controller.abort();
