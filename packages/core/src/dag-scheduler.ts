@@ -566,6 +566,9 @@ export class KovraDagScheduler {
     const parent = this.orchestrator.ledger.getTask(parentTaskId);
     const child = this.orchestrator.ledger.getTask(childTaskId);
     if (!parent || !child) return;
+    // Multiple rescue requests can queue while the same child is ready. The
+    // earlier request may have integrated and cleaned it up by the time this runs.
+    if (isChildIntegrated(child) || child.status !== "READY_FOR_HUMAN") return;
     if (parent.status === "CANCELLED" || parent.status === "STOPPING" || parent.status === "WAITING_APPROVAL") return;
     const parentVersion = this.orchestrator.getCancellationVersion(parentTaskId);
     const childVersion = this.orchestrator.getCancellationVersion(childTaskId);

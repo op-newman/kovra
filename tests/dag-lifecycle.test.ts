@@ -544,6 +544,36 @@ test("cancelling after DAG integration status prevents the Git merge from starti
   assert.equal(existsSync(join(result.parentTask.worktreePath, "child.txt")), false);
 });
 
+for (const requestCount of [2, 4]) {
+  test(`${requestCount} simultaneous rescue requests integrate the same child exactly once`, { timeout: 20000 }, async (t) => {
+    const f = fixture(t, async function* (input) {
+      writeFileSync(join(input.worktreePath, "child.txt"), "done");
+      yield { type: "completed", summary: "Child done." };
+    });
+    const dag = await f.dag([{ key: "child", goal: "Create child.txt" }]);
+    const child = dag.children[0];
+    assert.equal((await f.track(f.runtime.orchestrator.runTask(child.id))).status, "READY_FOR_HUMAN");
+    let integrationCalls = 0;
+    const integrate = f.runtime.workspace.integrateBranchIntoWorktree.bind(f.runtime.workspace);
+    f.runtime.workspace.integrateBranchIntoWorktree = async (...args) => {
+      integrationCalls += 1;
+      return integrate(...args);
+    };
+
+    const results = await Promise.all(Array.from({ length: requestCount }, () =>
+      f.track(f.runtime.orchestrator.dag.integrateRescuedChild(child.id))));
+    const latest = f.runtime.ledger.getTask(child.id)!;
+    assert.equal(latest.status, "DONE");
+    assert.ok(latest.integratedAt);
+    assert.ok(results.every((result) => result.integrated));
+    assert.equal(integrationCalls, 1);
+    assert.equal(f.events.filter((event) => event.type === "dag.node_integrated").length, 1);
+    assert.equal(readFileSync(join(dag.parentTask.worktreePath, "child.txt"), "utf8"), "done");
+    assert.equal((await f.run(dag.parentTask.id)).ok, true);
+    assert.equal(f.starts.length, 1, "Resuming the DAG must not rerun the integrated child");
+  });
+}
+
 test("an idle DAG rescue integration reserves its parent against writes, verify, and old-alias HTTP cleanup", { timeout: 20000 }, async (t) => {
   const f = fixture(t, async function* (input) {
     writeFileSync(join(input.worktreePath, "child.txt"), "done");
