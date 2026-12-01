@@ -9,6 +9,7 @@ import {
   type OpenAiToolDefinition,
 } from "./openai-client.ts";
 import type { KovraOrchestrator } from "./orchestrator.ts";
+import { DriverSelectionError, type DriverSelectionDecision } from "./router.ts";
 import type {
   AgentRole,
   BrainCompactionState,
@@ -103,6 +104,10 @@ const BRAIN_TOOLS: OpenAiToolDefinition[] = [
         type: "object",
         properties: {
           goal: { type: "string", description: "Overall epic/parent goal." },
+          acceptanceCriteria: {
+            type: "array", items: { type: "string" },
+            description: "Parent acceptance criteria and shared constraints propagated to all child workers. Keep each child's own acceptance criteria scoped to that child.",
+          },
           verifyCommand: {
             type: "string",
             description: "Optional full integration verification command executed on the parent branch after all subtasks merge.",
@@ -456,6 +461,7 @@ export class KovraSuperBrain {
       const batch = this.pendingSystemEvents.splice(0, this.pendingSystemEvents.length);
       if (batch.length === 0) return;
 
+      const cancellation = this.orchestrator.getCancellationSnapshot();
       void this.enqueueSerialized(async () => {
         // Deduplicate events for tasks that the Brain already inspected after the event occurred.
         const fresh = batch.filter((item) => {
@@ -467,7 +473,7 @@ export class KovraSuperBrain {
         const digest = `Background events arrived (${fresh.length}):\n${fresh
           .map((item) => `- [${item.source}] ${item.summary}`)
           .join("\n")}\n\nDecide whether to take a follow-up action (e.g. inspect full output, consult peer, verify, handoff, dispatch next step) or summarize concise progress to the user.`;
-        return this.runBrainTurn("event", digest);
+        return this.runBrainTurn("event", digest, cancellation);
       }).catch((err) => {
         const message = err instanceof Error ? err.message : String(err);
         const errorRecord: BrainMessageRecord = {
@@ -496,7 +502,8 @@ export class KovraSuperBrain {
    * User sends a direct message to the Super Brain (serialized cleanly with background event turns).
    */
   async chat(userMessage: string): Promise<BrainTurnResult> {
-    return this.enqueueSerialized(() => this.runBrainTurn("user", userMessage));
+    const cancellation = this.orchestrator.getCancellationSnapshot();
+    return this.enqueueSerialized(() => this.runBrainTurn("user", userMessage, cancellation));
   }
 
   private enqueueSerialized<T>(fn: () => Promise<T>): Promise<T> {
@@ -508,7 +515,8 @@ export class KovraSuperBrain {
     return next;
   }
 
-  private async runBrainTurn(kind: "user" | "event", content: string): Promise<BrainTurnResult> {
+  private async runBrainTurn(kind: "user" | "event", content: string,
+    cancellation = this.orchestrator.getCancellationSnapshot()): Promise<BrainTurnResult> {
     if (!this.customCompleter && (!this.config.baseUrl || !this.config.model)) {
       throw new Error("Super Brain LLM is not configured. Set baseUrl, apiKey, and model in .kovra/config.json or Web UI.");
     }
@@ -570,11 +578,11 @@ export class KovraSuperBrain {
         const READ_ONLY_TOOLS = new Set(["inspect_task", "get_run_output", "get_run_diff"]);
         const allReadOnly = toolCalls.length > 1 && toolCalls.every((tc) => READ_ONLY_TOOLS.has(tc.function.name));
         const execResults = allReadOnly
-          ? await Promise.all(toolCalls.map((tc) => this.executeToolCall(tc)))
+          ? await Promise.all(toolCalls.map((tc) => this.executeToolCall(tc, cancellation)))
           : [];
         if (!allReadOnly) {
           for (const tc of toolCalls) {
-            execResults.push(await this.executeToolCall(tc));
+            execResults.push(await this.executeToolCall(tc, cancellation));
           }
         }
 
@@ -658,7 +666,8 @@ export class KovraSuperBrain {
     return (params) => client.chatCompletion(params);
   }
 
-  private async executeToolCall(tc: OpenAiToolCall): Promise<BrainToolExecution> {
+  private async executeToolCall(tc: OpenAiToolCall,
+    cancellation?: { all: number; tasks: ReadonlyMap<string, number> }): Promise<BrainToolExecution> {
     let args: Record<string, unknown> = {};
     try {
       args = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
@@ -673,6 +682,16 @@ export class KovraSuperBrain {
 
     try {
       const name = tc.function.name;
+      const assertCurrentTurn = () => {
+        if (!cancellation || !["create_and_dispatch_task", "create_task_dag", "dispatch_worker", "handoff_task", "verify_task", "cancel_task"].includes(name)) return;
+        const current = this.orchestrator.getCancellationSnapshot();
+        const taskId = typeof args.taskId === "string" ? args.taskId : typeof args.reuseTaskId === "string" ? args.reuseTaskId : undefined;
+        if (current.all !== cancellation.all || (taskId &&
+            (current.tasks.get(taskId) ?? 0) !== (cancellation.tasks.get(taskId) ?? 0))) {
+          throw new Error("This Brain turn predates a stop request; its task action was cancelled. A new user request is required to resume.");
+        }
+      };
+      assertCurrentTurn();
 
       if (name === "create_and_dispatch_task") {
         const goal = String(args.goal ?? "").trim();
@@ -701,7 +720,12 @@ export class KovraSuperBrain {
             : [],
         });
 
-        this.launchAsyncWorker(task, { driverId, role });
+        try {
+          assertCurrentTurn();
+          if (this.orchestrator.getCancellationVersion(task.id) !== 0) throw new Error("New task was cancelled before dispatch");
+        }
+        catch (err) { await this.orchestrator.cancelTask(task.id, "Task creation interrupted by stop request"); throw err; }
+        const selection = await this.launchAsyncWorker(task, { driverId, role });
 
         return {
           tool: name,
@@ -715,7 +739,9 @@ export class KovraSuperBrain {
             workspacePort: task.workspacePort,
             detachedHead: task.detachedHead,
             dispatchedAsync: true,
-            driverId: driverId ?? "auto",
+            driverId: selection.driverId,
+            requestedDriverId: driverId ?? "auto",
+            selection,
             role,
           },
         };
@@ -742,11 +768,17 @@ export class KovraSuperBrain {
         const snapshot = await this.orchestrator.createTaskDag({
           repoPath: this.repoPath,
           goal,
+          acceptanceCriteria: Array.isArray(args.acceptanceCriteria) ? args.acceptanceCriteria.map(String) : [],
           verifyCommand: typeof args.verifyCommand === "string" ? args.verifyCommand : undefined,
           maxParallel: typeof args.maxParallel === "number" ? args.maxParallel : 2,
           nodes,
         });
 
+        try {
+          assertCurrentTurn();
+          if (this.orchestrator.getCancellationVersion(snapshot.parentTask.id) !== 0) throw new Error("New DAG was cancelled before dispatch");
+        }
+        catch (err) { await this.orchestrator.cancelTask(snapshot.parentTask.id, "DAG creation interrupted by stop request"); throw err; }
         this.launchAsyncDag(snapshot.parentTask);
 
         return {
@@ -777,13 +809,14 @@ export class KovraSuperBrain {
         const driverId = typeof args.driverId === "string" && args.driverId ? args.driverId : undefined;
         const instruction = String(args.instruction ?? "Continue task.");
 
-        this.launchAsyncWorker(task, { driverId, role, instruction, useDispatch: true });
+        const selection = await this.launchAsyncWorker(task, { driverId, role, instruction, useDispatch: true });
 
         return {
           tool: name,
           args,
           ok: true,
-          result: { taskId, dispatchedAsync: true, driverId: driverId ?? "auto", role },
+          result: { taskId, dispatchedAsync: true, driverId: selection.driverId,
+            requestedDriverId: driverId ?? "auto", selection, role },
         };
       }
 
@@ -946,7 +979,7 @@ export class KovraSuperBrain {
         const taskId = String(args.taskId ?? "");
         const reason = typeof args.reason === "string" ? args.reason : "Cancelled by Super Brain";
         const updated = await this.orchestrator.cancelTask(taskId, reason);
-        this.activeWorkers.delete(taskId);
+        if (updated.status === "CANCELLED") this.activeWorkers.delete(taskId);
         return {
           tool: name,
           args,
@@ -1023,39 +1056,73 @@ export class KovraSuperBrain {
         tool: tc.function.name,
         args,
         ok: false,
-        result: { error: err instanceof Error ? err.message : String(err) },
+        result: { error: err instanceof Error ? err.message : String(err),
+          ...(err instanceof DriverSelectionError ? { code: err.code, taskId: err.taskId, driverId: err.driverId } : {}) },
       };
     }
   }
 
-  private launchAsyncWorker(
+  private async launchAsyncWorker(
     task: TaskLedger,
     opts: { driverId?: string; role: AgentRole; instruction?: string; useDispatch?: boolean },
-  ): void {
-    this.activeWorkers.set(task.id, {
+  ): Promise<DriverSelectionDecision> {
+    this.orchestrator.assertTaskAvailable(task.id);
+    const workerInfo: ActiveWorkerInfo = {
       taskId: task.id,
       driverId: opts.driverId,
       role: opts.role,
       startedAt: Date.now(),
       goal: task.goal,
+    };
+    this.activeWorkers.set(task.id, workerInfo);
+    const clearWorker = () => {
+      if (this.activeWorkers.get(task.id) === workerInfo) this.activeWorkers.delete(task.id);
+    };
+
+    let selected = false;
+    let resolveSelection!: (decision: DriverSelectionDecision) => void;
+    let rejectSelection!: (error: unknown) => void;
+    const selection = new Promise<DriverSelectionDecision>((resolve, reject) => {
+      resolveSelection = resolve;
+      rejectSelection = reject;
     });
+    // A slow preparation hook need not finish before the Brain can acknowledge
+    // a stop request. The execution lease still stays held until it really exits.
+    const stopWaiting = this.orchestrator.bus.on("task.status_changed", (event) => {
+      if (event.taskId === task.id && ["STOPPING", "CANCELLED"].includes(String(event.data.status))) {
+        stopWaiting();
+        rejectSelection(new Error(`Task ${task.id} was cancelled before its engine selection receipt.`));
+      }
+    });
+    const onDriverSelected = (decision: DriverSelectionDecision) => {
+      if (this.activeWorkers.get(task.id) === workerInfo) workerInfo.driverId = decision.driverId;
+      if (!selected) {
+        selected = true;
+        stopWaiting();
+        resolveSelection(decision);
+      }
+    };
 
     const promise = opts.useDispatch
       ? this.orchestrator.dispatch(task.id, {
           driverId: opts.driverId,
           role: opts.role,
           instruction: opts.instruction,
+          onDriverSelected,
         })
       : this.orchestrator.runTask(task.id, {
           driverId: opts.driverId,
           role: opts.role,
           roleInstruction: opts.instruction,
+          onDriverSelected,
         });
 
     void promise
       .then(async (finished) => {
-        this.activeWorkers.delete(task.id);
-        if (finished.status === "CANCELLED") {
+        stopWaiting();
+        if (!selected) rejectSelection(new Error(`Task ${task.id} ended with status=${finished.status} before an engine was selected.`));
+        clearWorker();
+        if (finished.status === "CANCELLED" || finished.status === "STOPPING") {
           return;
         }
         // Self-healing DAG loop: if a rescued DAG child finishes cleanly, auto-integrate it
@@ -1081,9 +1148,11 @@ export class KovraSuperBrain {
         );
       })
       .catch((err) => {
-        this.activeWorkers.delete(task.id);
+        stopWaiting();
+        rejectSelection(err);
+        clearWorker();
         const latest = this.orchestrator.ledger.getTask(task.id);
-        if (latest?.status === "CANCELLED") {
+        if (latest?.status === "CANCELLED" || latest?.status === "STOPPING") {
           return;
         }
         this.enqueueExternalEvent(
@@ -1092,6 +1161,7 @@ export class KovraSuperBrain {
           task.id,
         );
       });
+    return selection;
   }
 
   private launchAsyncDag(parentTask: TaskLedger): void {
@@ -1107,7 +1177,7 @@ export class KovraSuperBrain {
       .runTaskDag(parentTask.id)
       .then((res) => {
         this.activeWorkers.delete(parentTask.id);
-        if (res.parentTask.status === "CANCELLED") {
+        if (res.parentTask.status === "CANCELLED" || res.parentTask.status === "STOPPING") {
           return;
         }
         const verifyNote =
@@ -1122,7 +1192,7 @@ export class KovraSuperBrain {
       .catch((err) => {
         this.activeWorkers.delete(parentTask.id);
         const latest = this.orchestrator.ledger.getTask(parentTask.id);
-        if (latest?.status === "CANCELLED") return;
+        if (latest?.status === "CANCELLED" || latest?.status === "STOPPING") return;
         this.enqueueExternalEvent(
           "dag.failed",
           `Task DAG ${parentTask.id} failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -1135,13 +1205,18 @@ export class KovraSuperBrain {
     task: TaskLedger,
     opts: { toDriver?: string; nextStepInstruction?: string },
   ): void {
-    this.activeWorkers.set(task.id, {
+    this.orchestrator.assertHandoffAvailable(task.id);
+    const workerInfo: ActiveWorkerInfo = {
       taskId: task.id,
       driverId: opts.toDriver,
       role: "implement",
       startedAt: Date.now(),
       goal: task.goal,
-    });
+    };
+    this.activeWorkers.set(task.id, workerInfo);
+    const clearWorker = () => {
+      if (this.activeWorkers.get(task.id) === workerInfo) this.activeWorkers.delete(task.id);
+    };
 
     void this.orchestrator
       .handoffTask(task.id, {
@@ -1151,7 +1226,8 @@ export class KovraSuperBrain {
         resumeImmediately: true,
       })
       .then(async ({ pack, task: finished }) => {
-        this.activeWorkers.delete(task.id);
+        clearWorker();
+        if (finished.status === "CANCELLED" || finished.status === "STOPPING") return;
         if (finished.parentTaskId && finished.status === "READY_FOR_HUMAN" && !finished.integratedAt) {
           const heal = await this.orchestrator.dag.integrateRescuedChild(finished.id);
           if (heal.shouldResumeDag && heal.parentTaskId) {
@@ -1171,7 +1247,9 @@ export class KovraSuperBrain {
         );
       })
       .catch((err) => {
-        this.activeWorkers.delete(task.id);
+        clearWorker();
+        const latest = this.orchestrator.ledger.getTask(task.id);
+        if (latest?.status === "CANCELLED" || latest?.status === "STOPPING") return;
         this.enqueueExternalEvent(
           "handoff.failed",
           `Task ${task.id} handoff failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -1278,7 +1356,7 @@ export class KovraSuperBrain {
     const driverLines = drivers
       .map(
         (d) =>
-          `- ${d.driverId} (${d.protocol}): ${d.inCooldown ? `COOLDOWN (${d.reason})` : d.available ? `READY (${d.version ?? "ok"})` : `UNAVAILABLE (${d.reason ?? ""})`}`,
+          `- ${d.driverId} (${d.protocol}): ${d.inCooldown ? `COOLDOWN (${d.reason})` : d.available ? `PROBE_OK (${d.version ?? "ok"}; connection and real task execution not verified by this probe)` : `PROBE_${(d.probeStatus ?? "unavailable").toUpperCase()} (${d.reason ?? ""})`}; latest recorded execution=${d.lastExecution ? `${d.lastExecution.status} (run ${d.lastExecution.runId})` : "none"}`,
       )
       .join("\n");
 

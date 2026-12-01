@@ -4,6 +4,7 @@ import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statS
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
+import { waitForProcessGroupExit } from "../../core/src/process-cancellation.ts";
 import type {
   ApplyLocalResult,
   BranchIntegrationResult,
@@ -449,71 +450,75 @@ export class GitWorktreeManager implements WorkspaceAdapter {
     command: string,
     timeoutMs = 120_000,
     envOverrides?: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<VerificationResult> {
     const startedAt = Date.now();
+    if (signal?.aborted) {
+      return { command, ok: false, exitCode: 130, durationMs: 0, stdout: "", stderr: "Verification cancelled", ranAt: Date.now() };
+    }
     return new Promise<VerificationResult>((resolvePromise) => {
       const child = spawn(command, {
         cwd: worktreePath,
         shell: true,
         windowsHide: true,
+        detached: process.platform !== "win32",
         env: envOverrides ? { ...process.env, ...envOverrides } : process.env,
         stdio: ["ignore", "pipe", "pipe"],
       });
-
       let stdout = "";
       let stderr = "";
-      let finished = false;
-
-      const timer = setTimeout(() => {
-        if (!finished) {
-          finished = true;
-          child.kill("SIGTERM");
-          resolvePromise({
-            command,
-            ok: false,
-            exitCode: 124,
-            durationMs: Date.now() - startedAt,
-            stdout,
-            stderr: `${stderr}\nVerification timed out after ${timeoutMs}ms`.trim(),
-            ranAt: Date.now(),
+      let interruption: "cancelled" | "timed out" | undefined;
+      let forceTimer: ReturnType<typeof setTimeout> | undefined;
+      let stopTree: Promise<void> | undefined;
+      const stop = (reason: "cancelled" | "timed out"): void => {
+        if (interruption) return;
+        interruption = reason;
+        if (process.platform === "win32" && child.pid) {
+          stopTree = new Promise<void>((resolve) => {
+            const killer = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], { windowsHide: true, stdio: "ignore" });
+            killer.once("error", () => { child.kill("SIGKILL"); resolve(); });
+            killer.once("close", (code) => { if (code !== 0) child.kill("SIGKILL"); resolve(); });
           });
+          return;
         }
-      }, timeoutMs);
-
-      child.stdout?.on("data", (chunk: Buffer) => {
-        stdout += chunk.toString("utf8");
-      });
-      child.stderr?.on("data", (chunk: Buffer) => {
-        stderr += chunk.toString("utf8");
-      });
-
-      child.on("error", (err) => {
-        if (finished) return;
-        finished = true;
-        clearTimeout(timer);
-        resolvePromise({
-          command,
-          ok: false,
-          exitCode: 1,
-          durationMs: Date.now() - startedAt,
-          stdout,
-          stderr: err.message,
-          ranAt: Date.now(),
+        const sendSignal = (name: NodeJS.Signals): void => {
+          try { if (child.pid) process.kill(-child.pid, name); } catch { /* Already exited. */ }
+        };
+        sendSignal("SIGTERM");
+        stopTree = new Promise<void>((resolve) => {
+          // Keep the lease during the grace period even if the shell exits first:
+          // grandchildren in its group may still be alive and ignoring SIGTERM.
+          forceTimer = setTimeout(async () => {
+            sendSignal("SIGKILL");
+            if (child.pid) await waitForProcessGroupExit(child.pid);
+            resolve();
+          }, 1500);
+          child.once("close", () => {
+            try { if (child.pid) process.kill(-child.pid, 0); }
+            catch { if (forceTimer) clearTimeout(forceTimer); resolve(); }
+          });
         });
-      });
-
-      child.on("close", (code) => {
-        if (finished) return;
-        finished = true;
+      };
+      const onAbort = (): void => stop("cancelled");
+      signal?.addEventListener("abort", onAbort, { once: true });
+      const timer = setTimeout(() => stop("timed out"), timeoutMs);
+      let spawnError: Error | undefined;
+      child.stdout?.on("data", (chunk: Buffer) => { stdout += chunk.toString("utf8"); });
+      child.stderr?.on("data", (chunk: Buffer) => { stderr += chunk.toString("utf8"); });
+      // Node emits close after error; it is the only completion boundary here.
+      child.once("error", (err) => { spawnError = err; });
+      child.once("close", async (code) => {
         clearTimeout(timer);
-        const exitCode = code ?? 1;
+        signal?.removeEventListener("abort", onAbort);
+        await stopTree;
+        const exitCode = interruption === "cancelled" ? 130 : interruption === "timed out" ? 124 : (code ?? 1);
         resolvePromise({
           command,
-          ok: exitCode === 0,
+          ok: !interruption && !spawnError && exitCode === 0,
           exitCode,
           durationMs: Date.now() - startedAt,
           stdout,
-          stderr,
+          stderr: [stderr, spawnError?.message, interruption ? `Verification ${interruption}${interruption === "timed out" ? ` after ${timeoutMs}ms` : ""}` : ""].filter(Boolean).join("\n"),
           ranAt: Date.now(),
         });
       });
@@ -899,9 +904,43 @@ export class GitWorktreeManager implements WorkspaceAdapter {
     };
   }
 
-  async abortMergeInWorktree(worktreePath: string): Promise<void> {
+  async abortMergeInWorktree(worktreePath: string, options: { recoveryTaskId?: string } = {}): Promise<void> {
     const absWt = resolve(worktreePath);
-    await runGit(absWt, ["merge", "--abort"]);
+    const pending = await runGit(absWt, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]);
+    if (!pending.ok) {
+      const unmerged = await runGit(absWt, ["ls-files", "-u"]);
+      if (!unmerged.ok || unmerged.stdout.trim()) throw new Error(`Cannot confirm a clean merge index in ${absWt}: ${unmerged.stderr || unmerged.stdout}`);
+      return;
+    }
+    // A resolver may change a non-conflicted incoming file, making ordinary
+    // merge --abort refuse to overwrite it. Preserve the entire attempt first.
+    const recovery = options.recoveryTaskId ? await this.captureCheckpoint({
+      worktreePath: absWt, taskId: options.recoveryTaskId,
+      checkpointName: `conflict-recovery-${randomUUID().slice(0, 8)}`,
+      message: "Preserve interrupted DAG conflict resolution before abort",
+    }) : undefined;
+    if (options.recoveryTaskId && (!recovery?.ok || !recovery.ref)) {
+      throw new Error(`Could not preserve interrupted merge changes; merge retained for recovery: ${recovery?.error ?? "checkpoint missing"}`);
+    }
+    const aborted = await runGit(absWt, ["merge", "--abort"]);
+    if (!aborted.ok) {
+      if (!recovery?.ok || !recovery.ref) {
+        throw new Error(`Git merge --abort failed; workspace retained for manual recovery: ${aborted.stderr || aborted.stdout}. ${recovery?.error ?? "No recovery checkpoint authorized."}`);
+      }
+      // Only the scheduler authorizes this fallback while it exclusively owns
+      // the integration worktree; HEAD is still the pre-merge integration commit.
+      const reset = await runGit(absWt, ["reset", "--hard", "HEAD"]);
+      if (!reset.ok) throw new Error(`Merge recovery failed; saved changes at ${recovery.ref}: ${reset.stderr || reset.stdout}`);
+      const cleaned = await runGit(absWt, ["clean", "-fd", "-e", ".kovra"]);
+      if (!cleaned.ok) throw new Error(`Merge cleanup failed; saved changes at ${recovery.ref}: ${cleaned.stderr || cleaned.stdout}`);
+    }
+    const [mergeHead, unmerged] = await Promise.all([
+      runGit(absWt, ["rev-parse", "-q", "--verify", "MERGE_HEAD"]),
+      runGit(absWt, ["ls-files", "-u"]),
+    ]);
+    if (mergeHead.ok || !unmerged.ok || unmerged.stdout.trim()) {
+      throw new Error(`Merge cleanup is unconfirmed in ${absWt}${recovery?.ref ? `; recovery checkpoint ${recovery.ref}` : ""}`);
+    }
   }
 
   /**

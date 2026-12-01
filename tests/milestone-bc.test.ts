@@ -554,10 +554,11 @@ test("Super Brain executes parallel read-only tool calls concurrently and suppor
           const lastUser = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
           if (lastUser.includes("consult.completed")) {
             sawAsyncConsultEvent = true;
-            return { message: { role: "assistant", content: "Received async consult result." } };
+            return { finishReason: "stop", message: { role: "assistant", content: "Received async consult result." } };
           }
           if (callStep === 1) {
             return {
+              finishReason: "tool_calls",
               message: {
                 role: "assistant",
                 content: null,
@@ -578,6 +579,7 @@ test("Super Brain executes parallel read-only tool calls concurrently and suppor
           }
           if (callStep === 2) {
             return {
+              finishReason: "tool_calls",
               message: {
                 role: "assistant",
                 content: null,
@@ -594,7 +596,7 @@ test("Super Brain executes parallel read-only tool calls concurrently and suppor
               },
             };
           }
-          return { message: { role: "assistant", content: "Inspected both tasks and started async consultation." } };
+          return { finishReason: "stop", message: { role: "assistant", content: "Inspected both tasks and started async consultation." } };
         },
       });
 

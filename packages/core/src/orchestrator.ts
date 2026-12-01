@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { existsSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
+import { resolve } from "node:path";
 import {
   KovraDagScheduler,
   type CreateTaskDagInput,
@@ -14,7 +15,7 @@ import {
 } from "./handoff-compiler.ts";
 import { HookBlockedError, KovraHookRegistry } from "./hooks.ts";
 import type { LedgerStore } from "./ledger-store.ts";
-import type { DriverRouter } from "./router.ts";
+import { DriverSelectionError, type DriverRouter, type DriverSelectionDecision } from "./router.ts";
 import type {
   AgentDriver,
   AgentRole,
@@ -63,6 +64,8 @@ export interface RunTaskOptions {
   /** Softly prefer excluding these drivers on the first attempt, but allow falling back to them if backups fail. */
   preferExcludeFirstAttempt?: string[];
   skipAutoVerify?: boolean;
+  /** Initial routing receipt; does not wait for the worker to finish. */
+  onDriverSelected?: (decision: DriverSelectionDecision) => void;
 }
 
 export interface DispatchOptions {
@@ -72,6 +75,7 @@ export interface DispatchOptions {
   permissionMode?: PermissionMode;
   excludeDrivers?: string[];
   skipAutoVerify?: boolean;
+  onDriverSelected?: (decision: DriverSelectionDecision) => void;
 }
 
 export interface ConsultOptions {
@@ -103,6 +107,37 @@ export interface CrossReviewOptions {
 const DECISION_REGEX = /\[KOVRA_DECISION:\s*(.+?)\]/gi;
 const DEAD_END_REGEX = /\[KOVRA_DEAD_END:\s*(.+?)\s*\|\s*(.+?)\]/gi;
 
+function workspaceKey(path: string): string {
+  try { return realpathSync(path); } catch { return resolve(path); }
+}
+
+interface TaskExecution {
+  id: string;
+  taskId: string;
+  workspacePath: string;
+  controller: AbortController;
+  cancelReason?: string;
+  done: Promise<void>;
+  finish: () => void;
+  operations: Set<Promise<unknown>>;
+  phase: "preparation" | "routing" | "execution" | "verification";
+  driverId?: string;
+}
+
+export class TaskBusyError extends Error {
+  constructor(taskId: string) {
+    super(`Task ${taskId} is already running or stopping; wait for it to finish before dispatching again.`);
+    this.name = "TaskBusyError";
+  }
+}
+
+class ExecutionCancelledError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ExecutionCancelledError";
+  }
+}
+
 export class KovraOrchestrator {
   readonly ledger: LedgerStore;
   readonly router: DriverRouter;
@@ -115,17 +150,228 @@ export class KovraOrchestrator {
 
   private readonly activeAbortControllers = new Map<
     string,
-    { controller: AbortController; driver: AgentDriver; runId: string; cancelledByUser?: boolean }
+    { controller: AbortController; driver: AgentDriver; runId: string; execution: TaskExecution; interruptRequested?: boolean }
   >();
+  private readonly activeExecutions = new Map<string, TaskExecution>();
+  private readonly pendingHandoffs = new Map<string, object>();
+  private readonly cancellationVersions = new Map<string, number>();
+  private stopAllVersion = 0;
+  private readonly stoppingTasks = new Map<string, { reason: string; done: Promise<void> }>();
   private inPlaceWriteQueue: Promise<void> = Promise.resolve();
+  private readonly workspaceMutations = new Map<object, Set<string>>();
 
-  private withInPlaceWriteLock<T>(fn: () => Promise<T>): Promise<T> {
-    const next = this.inPlaceWriteQueue.then(fn, fn);
-    this.inPlaceWriteQueue = next.then(
-      () => undefined,
-      () => undefined,
-    );
-    return next;
+  private async withInPlaceWriteLock<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    const previous = this.inPlaceWriteQueue;
+    let release!: () => void;
+    const gate = new Promise<void>((resolveGate) => { release = resolveGate; });
+    this.inPlaceWriteQueue = previous.then(() => gate, () => gate);
+    let onAbort: (() => void) | undefined;
+    try {
+      await Promise.race([
+        previous,
+        new Promise<never>((_, reject) => {
+          onAbort = () => reject(new ExecutionCancelledError("Execution cancelled while waiting for the local write lock"));
+          if (signal?.aborted) onAbort();
+          else signal?.addEventListener("abort", onAbort, { once: true });
+        }),
+      ]);
+      if (signal?.aborted) throw new ExecutionCancelledError("Execution cancelled");
+      return await fn();
+    } finally {
+      if (onAbort) signal?.removeEventListener("abort", onAbort);
+      release();
+    }
+  }
+
+  getCancellationVersion(taskId: string): number {
+    return this.cancellationVersions.get(taskId) ?? 0;
+  }
+
+  getCancellationSnapshot(): { all: number; tasks: ReadonlyMap<string, number> } {
+    return { all: this.stopAllVersion, tasks: new Map(this.cancellationVersions) };
+  }
+
+  /** Synchronous admission check, also used before acknowledging asynchronous API/tool dispatch. */
+  assertTaskAvailable(taskId: string): void {
+    this.assertTaskAvailableForOwner(taskId);
+  }
+
+  private assertDagWorkspaceAvailable(task: TaskLedger, owner?: object): void {
+    this.assertDagPathsAvailable(task.id, [task.worktreePath, task.repoPath], owner);
+  }
+
+  private assertDagPathsAvailable(taskId: string, paths: string[], owner?: object): void {
+    const keys = new Set(paths.filter(Boolean).map(workspaceKey));
+    for (const parentId of this.dag.getReservedParentTaskIds()) {
+      const parent = this.requireTask(parentId);
+      if ((parentId === taskId || (parent.worktreePath && keys.has(workspaceKey(parent.worktreePath)))) &&
+          !(parentId === taskId && this.dag.isParentOwner(parentId, owner))) {
+        throw new TaskBusyError(taskId);
+      }
+    }
+  }
+
+  private assertNoWorkspaceMutation(task: TaskLedger): void {
+    const key = workspaceKey(task.worktreePath || task.repoPath);
+    if ([...this.workspaceMutations.values()].some((paths) => paths.has(key))) throw new TaskBusyError(task.id);
+  }
+
+  private assertTaskAvailableForOwner(taskId: string, owner?: object): void {
+    const task = this.requireTask(taskId);
+    this.assertDagWorkspaceAvailable(task, owner);
+    this.assertNoWorkspaceMutation(task);
+    if (this.activeExecutions.has(taskId) || this.pendingHandoffs.has(taskId) || task.status === "STOPPING") throw new TaskBusyError(taskId);
+    const workspacePath = task.worktreePath ? workspaceKey(task.worktreePath) : "";
+    // Keep the existing local-inplace queue; also protect explicitly reused isolated workspaces.
+    if (task.workspaceMode !== "local-inplace" && task.workspaceMode !== "local-readonly") {
+      for (const execution of this.activeExecutions.values()) {
+        if (workspacePath && execution.workspacePath === workspacePath) throw new TaskBusyError(taskId);
+      }
+      for (const pendingId of this.pendingHandoffs.keys()) {
+        const pending = this.requireTask(pendingId);
+        if (workspacePath && pending.worktreePath && workspaceKey(pending.worktreePath) === workspacePath) throw new TaskBusyError(taskId);
+      }
+    }
+  }
+
+  assertHandoffAvailable(taskId: string): void {
+    const task = this.requireTask(taskId);
+    this.assertDagWorkspaceAvailable(task);
+    this.assertNoWorkspaceMutation(task);
+    if (this.pendingHandoffs.has(taskId) || task.status === "STOPPING") throw new TaskBusyError(taskId);
+    if (!this.activeExecutions.has(taskId)) this.assertTaskAvailable(taskId);
+  }
+
+  private assertExecutionCurrent(execution: TaskExecution): void {
+    if (this.activeExecutions.get(execution.taskId) !== execution || execution.controller.signal.aborted) {
+      throw new ExecutionCancelledError(execution.cancelReason ?? "Execution is no longer current");
+    }
+  }
+
+  private async withTaskExecution<T>(taskId: string, fn: (execution: TaskExecution) => Promise<T>,
+    options: { dagOwner?: object; recordFailure?: boolean } = {}): Promise<T> {
+    this.assertTaskAvailableForOwner(taskId, options.dagOwner);
+    const task = this.requireTask(taskId);
+    let finish!: () => void;
+    const execution: TaskExecution = {
+      id: `execution_${randomUUID()}`,
+      taskId,
+      workspacePath: task.worktreePath ? workspaceKey(task.worktreePath) : "",
+      controller: new AbortController(),
+      done: new Promise<void>((resolveDone) => { finish = resolveDone; }),
+      finish: () => finish(),
+      operations: new Set(),
+      phase: "preparation",
+    };
+    // Acquire before the first await, including dispatch/handoff preparation and local-lock waits.
+    this.activeExecutions.set(taskId, execution);
+    try {
+      const result = await fn(execution);
+      this.assertExecutionCurrent(execution);
+      return result;
+    } catch (err) {
+      // A cancelled or superseded owner must never publish a late failure.
+      this.assertExecutionCurrent(execution);
+      if (!(err instanceof ExecutionCancelledError) && options.recordFailure !== false) this.recordExecutionFailure(execution, err);
+      throw err;
+    } finally {
+      // Manual verification may join an active worker; it must settle before releasing its workspace.
+      while (execution.operations.size) await Promise.allSettled([...execution.operations]);
+      if (this.activeExecutions.get(taskId) === execution) {
+        if (execution.cancelReason !== undefined && !this.dag.isParentReserved(taskId)) {
+          const children = this.ledger.listChildTasks(taskId);
+          await Promise.allSettled(children.map((child) => this.stoppingTasks.get(child.id)?.done));
+          this.finishCancellation(taskId, execution.cancelReason);
+        }
+        this.activeExecutions.delete(taskId);
+        if (execution.cancelReason !== undefined) this.finishIdleCancelledParent(taskId);
+      }
+      execution.finish();
+    }
+  }
+
+  /** Serialize host-side Git mutations too, without treating rejected Git operations as worker failures. */
+  async mutateTaskWorkspace<T>(taskId: string, operation: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const task = this.requireTask(taskId);
+    return this.withTaskExecution(taskId, (execution) =>
+      this.mutateWorkspacePaths([task.worktreePath, task.repoPath], () => {
+        this.assertExecutionCurrent(execution);
+        return operation(execution.controller.signal);
+      }, taskId), { recordFailure: false });
+  }
+
+  private async mutateWorkspacePaths<T>(paths: string[], operation: () => Promise<T>, taskId = "workspace"): Promise<T> {
+    this.assertDagPathsAvailable(taskId, paths);
+    const keys = new Set(paths.filter(Boolean).map(workspaceKey));
+    for (const active of this.activeExecutions.values()) {
+      if (active.taskId !== taskId && keys.has(active.workspacePath)) throw new TaskBusyError(taskId);
+    }
+    for (const pendingId of this.pendingHandoffs.keys()) {
+      const task = this.requireTask(pendingId);
+      if (task.worktreePath && keys.has(workspaceKey(task.worktreePath))) throw new TaskBusyError(taskId);
+    }
+    for (const active of this.workspaceMutations.values()) {
+      if ([...keys].some((key) => active.has(key))) throw new TaskBusyError(taskId);
+    }
+    const token = {};
+    this.workspaceMutations.set(token, keys);
+    try { return await operation(); }
+    finally { this.workspaceMutations.delete(token); }
+  }
+
+  private recordExecutionFailure(execution: TaskExecution, error?: unknown): void {
+    this.assertExecutionCurrent(execution);
+    const task = this.requireTask(execution.taskId);
+    const routingError = error instanceof DriverSelectionError ? error : undefined;
+    if (routingError) routingError.taskId = task.id;
+    const message = error !== undefined
+      ? error instanceof Error ? error.message : String(error)
+      : execution.phase === "verification"
+        ? `Verification failed${task.verifyCommand ? `: ${task.verifyCommand}` : ""}`
+        : task.runs.at(-1)?.errorMessage ?? "Task execution ended with FAILED status";
+    const failure = {
+      message,
+      code: routingError?.code ?? (execution.phase === "verification" ? "VERIFICATION_FAILED" : "EXECUTION_FAILED"),
+      phase: execution.phase,
+      driverId: routingError?.driverId ?? execution.driverId,
+      at: Date.now(),
+      executionId: execution.id,
+    };
+    // Persist before notifying subscribers, including failures before any run exists.
+    this.ledger.appendEvent({ taskId: task.id, eventType: "task.failed", payload: failure, createdAt: failure.at });
+    this.transitionTaskStatus(task.id, "FAILED", null, null);
+    this.bus.emit({ type: "task.failed", taskId: task.id, driverId: failure.driverId,
+      timestamp: failure.at, data: failure });
+  }
+
+  private requestRunInterrupt(active: NonNullable<ReturnType<typeof this.activeAbortControllers.get>>): void {
+    if (active.interruptRequested) return;
+    active.interruptRequested = true;
+    void Promise.resolve().then(() => active.driver.interrupt?.(active.runId)).catch((err) => {
+      const message = err instanceof Error ? err.message : String(err);
+      this.ledger.appendEvent({ taskId: active.execution.taskId, runId: active.runId,
+        eventType: "task.cancel_error", payload: { message } });
+      this.bus.emit({ type: "task.status_changed", taskId: active.execution.taskId, timestamp: Date.now(),
+        data: { status: this.requireTask(active.execution.taskId).status, cancellationError: message } });
+    });
+  }
+
+  private finishIdleCancelledParent(taskId: string): void {
+    const parentId = this.requireTask(taskId).parentTaskId;
+    if (!parentId || this.activeExecutions.has(parentId) || this.dag.isParentReserved(parentId)) return;
+    if (this.requireTask(parentId).status !== "STOPPING") return;
+    if (this.ledger.listChildTasks(parentId).some((child) =>
+      this.activeExecutions.has(child.id) || child.status === "STOPPING")) return;
+    this.finishCancellation(parentId, this.stoppingTasks.get(parentId)?.reason ?? "Parent cancellation completed");
+    this.finishIdleCancelledParent(parentId);
+  }
+
+  private finishCancellation(taskId: string, reason: string): void {
+    if (this.requireTask(taskId).status === "CANCELLED") return;
+    this.transitionTaskStatus(taskId, "CANCELLED", null, null);
+    const now = Date.now();
+    this.ledger.appendEvent({ taskId, eventType: "task.cancelled", payload: { reason }, createdAt: now });
+    this.bus.emit({ type: "task.cancelled", taskId, timestamp: now, data: { reason } });
   }
 
   private buildWorkspaceEnv(task: TaskLedger): Record<string, string> {
@@ -204,9 +450,14 @@ export class KovraOrchestrator {
     targetRunId: string,
     options: { mode?: "after" | "before"; reason?: string; recordDeadEnd?: boolean } = {},
   ): Promise<{ task: TaskLedger; restoredRef: string; discardedRunIds: string[] }> {
+    return this.mutateTaskWorkspace(taskId, (signal) => this.rollbackToRunOwned(taskId, targetRunId, options, signal));
+  }
+
+  private async rollbackToRunOwned(taskId: string, targetRunId: string,
+    options: { mode?: "after" | "before"; reason?: string; recordDeadEnd?: boolean }, signal: AbortSignal): Promise<{ task: TaskLedger; restoredRef: string; discardedRunIds: string[] }> {
     const task = this.requireTask(taskId);
     if (
-      this.activeAbortControllers.has(taskId) ||
+      task.status === "STOPPING" ||
       task.status === "RUNNING" ||
       task.status === "VERIFYING" ||
       task.status === "HANDING_OFF"
@@ -226,7 +477,9 @@ export class KovraOrchestrator {
       throw new Error(`No ${mode} checkpoint ref recorded for run ${targetRunId}`);
     }
 
+    signal.throwIfAborted();
     const res = await this.workspace.restoreCheckpoint(task.worktreePath, ref);
+    signal.throwIfAborted();
     if (!res.ok) {
       throw new Error(res.error ?? `Failed to restore checkpoint ${ref}`);
     }
@@ -285,6 +538,7 @@ export class KovraOrchestrator {
   async createTask(input: CreateTaskInput): Promise<TaskLedger> {
     const taskId = `task_${randomUUID().slice(0, 8)}`;
     const now = Date.now();
+    this.assertDagPathsAvailable(taskId, [input.repoPath]);
 
     let worktreePath = input.repoPath;
     let branchName = "HEAD";
@@ -297,6 +551,7 @@ export class KovraOrchestrator {
       if (!donor || !donor.worktreePath || !existsSync(donor.worktreePath)) {
         throw new Error(`Cannot reuse workspace from task ${input.reuseWorkspaceFromTaskId}: worktree not available.`);
       }
+      this.assertDagWorkspaceAvailable(donor);
       worktreePath = donor.worktreePath;
       branchName = donor.branchName;
       workspaceMode = donor.workspaceMode ?? "isolated";
@@ -361,15 +616,36 @@ export class KovraOrchestrator {
   }
 
   async runTask(taskId: string, options: RunTaskOptions = {}): Promise<TaskLedger> {
-    const initial = this.requireTask(taskId);
-    if (initial.workspaceMode === "local-inplace") {
-      return this.withInPlaceWriteLock(() => this.runTaskInternal(taskId, options));
-    }
-    return this.runTaskInternal(taskId, options);
+    return this.runTaskForOwner(taskId, options);
   }
 
-  private async runTaskInternal(taskId: string, options: RunTaskOptions = {}): Promise<TaskLedger> {
+  /** Scheduler-only operation: the opaque owner is never accepted from HTTP or Brain tools. */
+  async runDagParentTask(taskId: string, owner: object, options: RunTaskOptions): Promise<TaskLedger> {
+    if (!this.dag.isParentOwner(taskId, owner)) throw new TaskBusyError(taskId);
+    return this.runTaskForOwner(taskId, options, owner);
+  }
+
+  private async runTaskForOwner(taskId: string, options: RunTaskOptions, owner?: object): Promise<TaskLedger> {
+    try {
+      await this.withTaskExecution(taskId, (execution) => this.runOwnedTask(taskId, options, execution), { dagOwner: owner });
+    } catch (err) {
+      if (!(err instanceof ExecutionCancelledError)) throw err;
+    }
+    return this.requireTask(taskId);
+  }
+
+  private runOwnedTask(taskId: string, options: RunTaskOptions, execution: TaskExecution): Promise<TaskLedger> {
+    if (this.requireTask(taskId).workspaceMode === "local-inplace") {
+      return this.withInPlaceWriteLock(() => this.runTaskInternal(taskId, options, execution), execution.controller.signal);
+    }
+    return this.runTaskInternal(taskId, options, execution);
+  }
+
+  private async runTaskInternal(taskId: string, options: RunTaskOptions, execution: TaskExecution): Promise<TaskLedger> {
+    this.assertExecutionCurrent(execution);
     let task = await this.ensureTaskWorktree(taskId);
+    this.assertExecutionCurrent(execution);
+    execution.workspacePath = workspaceKey(task.worktreePath || task.repoPath);
     const role: AgentRole = options.role ?? "implement";
     const maxFailovers = task.routingPolicy.maxFailovers ?? 3;
     const excludedDrivers = new Set<string>(options.excludeDrivers ?? []);
@@ -389,6 +665,7 @@ export class KovraOrchestrator {
         permissionMode: effectivePermissionMode,
         instruction: effectiveRoleInstruction,
       });
+      this.assertExecutionCurrent(execution);
       explicitDriverId = hookCtx.driverId;
       effectivePermissionMode = hookCtx.permissionMode;
       effectiveRoleInstruction = hookCtx.instruction;
@@ -408,33 +685,49 @@ export class KovraOrchestrator {
     let failoverCount = 0;
 
     while (true) {
+      this.assertExecutionCurrent(execution);
       task = this.requireTask(taskId);
 
-      let driver: AgentDriver;
+      execution.phase = "routing";
+      let selection: Awaited<ReturnType<DriverRouter["selectDriverWithDecision"]>>;
       const softExcluded = failoverCount === 0 ? (options.preferExcludeFirstAttempt ?? []) : [];
       if (!explicitDriverId && softExcluded.length > 0) {
         try {
-          driver = await this.router.selectDriver({
+          selection = await this.router.selectDriverWithDecision({
             role,
             policy: task.routingPolicy,
             excludeDrivers: [...excludedDrivers, ...softExcluded],
+            signal: execution.controller.signal,
           });
-        } catch {
-          driver = await this.router.selectDriver({
+        } catch (err) {
+          this.assertExecutionCurrent(execution);
+          if (!(err instanceof DriverSelectionError) || err.code !== "NO_AVAILABLE_DRIVERS") throw err;
+          selection = await this.router.selectDriverWithDecision({
             role,
             policy: task.routingPolicy,
             excludeDrivers: [...excludedDrivers],
+            signal: execution.controller.signal,
           });
         }
       } else {
-        driver = await this.router.selectDriver({
+        selection = await this.router.selectDriverWithDecision({
           role,
           policy: task.routingPolicy,
           explicitDriverId,
           excludeDrivers: [...excludedDrivers],
+          signal: execution.controller.signal,
         });
       }
       explicitDriverId = undefined;
+      this.assertExecutionCurrent(execution);
+      const { driver, decision } = selection;
+      execution.driverId = driver.profile.id;
+      this.ledger.appendEvent({ taskId, driverId: driver.profile.id, eventType: "routing.selected", payload: decision });
+      this.bus.emit({ type: "routing.selected", taskId, driverId: driver.profile.id,
+        timestamp: decision.selectedAt, data: { ...decision } });
+      if (failoverCount === 0) options.onDriverSelected?.(decision);
+      this.assertExecutionCurrent(execution);
+      execution.phase = "execution";
 
       if (currentHandoff && !currentHandoff.toDriver) {
         currentHandoff.toDriver = driver.profile.id;
@@ -445,12 +738,19 @@ export class KovraOrchestrator {
       const basePrompt = currentHandoff
         ? renderHandoffPrompt(currentHandoff, role, effectiveRoleInstruction)
         : renderInitialPrompt(task, role, repoMemory);
-      const prompt =
+      let prompt =
         !currentHandoff && effectiveRoleInstruction
           ? `${basePrompt}\n\n## Specific Instruction\n${effectiveRoleInstruction}`
           : basePrompt;
+      const parent = task.parentTaskId ? this.ledger.getTask(task.parentTaskId) : undefined;
+      if (parent?.acceptanceCriteria.length) {
+        prompt += `\n\n## Parent Acceptance Criteria and Shared Constraints\n` +
+          `Honor shared constraints while staying scoped to your own subtask. Overall acceptance is evaluated after integration.\n` +
+          parent.acceptanceCriteria.map((criterion) => `- ${criterion}`).join("\n");
+      }
 
       const outcome = await this.executeSingleRun({
+        execution,
         task,
         driver,
         role,
@@ -459,11 +759,14 @@ export class KovraOrchestrator {
         handoffInId: currentHandoff?.id,
       });
 
+      this.assertExecutionCurrent(execution);
+
       await this.hooks.runAfterRun({
         task: this.requireTask(taskId),
         run: outcome.run,
         outcomeKind: outcome.kind,
       });
+      this.assertExecutionCurrent(execution);
 
       if (outcome.kind === "completed") {
         // A clean completion proves this driver is healthy again; clear any stale cooldown
@@ -478,13 +781,16 @@ export class KovraOrchestrator {
           role !== "review" &&
           role !== "research"
         ) {
+          execution.phase = "verification";
           this.transitionTaskStatus(taskId, "VERIFYING", null, null);
           verification = await this.workspace.runVerification(
             task.worktreePath,
             task.verifyCommand,
             undefined,
             this.buildWorkspaceEnv(task),
+            execution.controller.signal,
           );
+          this.assertExecutionCurrent(execution);
           outcome.run.verifiedOk = verification.ok;
           this.ledger.updateRun(outcome.run);
           this.ledger.appendEvent({
@@ -535,7 +841,7 @@ export class KovraOrchestrator {
                 .list()
                 .some((d) => d.profile.id !== driver.profile.id && !excludedDrivers.has(d.profile.id));
               if (!hasAlternative) {
-                this.transitionTaskStatus(taskId, "FAILED", null, null);
+                this.recordExecutionFailure(execution, new Error(`Verification failed: ${verification.command}; ${osc.detail ?? "workspace oscillation"}; no alternative driver is available.`));
                 return this.requireTask(taskId);
               }
               excludedDrivers.add(driver.profile.id);
@@ -547,6 +853,7 @@ export class KovraOrchestrator {
               task.branchName,
               verification,
             );
+            this.assertExecutionCurrent(execution);
             currentHandoff = await this.handoffCompiler.compile({
               task: this.requireTask(taskId),
               fromDriver: driver.profile.id,
@@ -558,13 +865,13 @@ export class KovraOrchestrator {
                 ? `Previous driver (${driver.profile.id}) hit workspace oscillation (${osc.detail}). Take a fresh approach and fix verification command \`${verification.command}\` (exit ${verification.exitCode}).`
                 : `Verification command \`${verification.command}\` failed (exit ${verification.exitCode}). Diagnose the failure output and fix the issue.`,
             });
+            this.assertExecutionCurrent(execution);
             this.ledger.saveHandoff(currentHandoff);
             continue;
           }
         }
 
         const nextStatus = verification && !verification.ok ? "FAILED" : "READY_FOR_HUMAN";
-        this.transitionTaskStatus(taskId, nextStatus, null, null);
 
         // Zero-Diff Auto-GC (Claude Code pattern): if a standalone detached/research/review isolated worktree
         // finished with zero file changes and zero commits ahead of base, reclaim it automatically so disk stays clean.
@@ -580,6 +887,7 @@ export class KovraOrchestrator {
           const hasChanges = await this.workspace
             .hasWorkspaceChanges(latestAfter.worktreePath)
             .catch(() => true);
+          this.assertExecutionCurrent(execution);
           if (!hasChanges) {
             await this.workspace
               .removeWorktree(latestAfter.repoPath, latestAfter.worktreePath, latestAfter.branchName)
@@ -602,6 +910,12 @@ export class KovraOrchestrator {
           }
         }
 
+        this.assertExecutionCurrent(execution);
+        if (nextStatus === "FAILED") {
+          this.recordExecutionFailure(execution, new Error(`Verification failed: ${verification!.command} (exit ${verification!.exitCode})`));
+        } else {
+          this.transitionTaskStatus(taskId, nextStatus, null, null);
+        }
         return this.requireTask(taskId);
       }
 
@@ -640,6 +954,7 @@ export class KovraOrchestrator {
         this.transitionTaskStatus(taskId, "HANDING_OFF", null, null);
 
         const snapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
+        this.assertExecutionCurrent(execution);
         const pack = await this.handoffCompiler.compile({
           task: this.requireTask(taskId),
           fromDriver: driver.profile.id,
@@ -648,6 +963,7 @@ export class KovraOrchestrator {
           recentEvents: this.ledger.getTaskEvents(taskId, 50),
           repoMemory,
         });
+        this.assertExecutionCurrent(execution);
         this.ledger.saveHandoff(pack);
 
         this.bus.emit({
@@ -673,90 +989,83 @@ export class KovraOrchestrator {
   }
 
   getActiveTaskIds(): string[] {
-    return [...this.activeAbortControllers.keys()];
+    return [...new Set([...this.activeExecutions.keys(), ...this.pendingHandoffs.keys(), ...this.dag.getReservedParentTaskIds()])];
   }
 
   async cancelTask(taskId: string, reason = "Cancelled by user"): Promise<TaskLedger> {
     const task = this.requireTask(taskId);
+    const existingStop = this.stoppingTasks.get(taskId);
+    this.cancellationVersions.set(taskId, this.getCancellationVersion(taskId) + 1);
+    if (existingStop && task.status === "STOPPING") return task;
+    const execution = this.activeExecutions.get(taskId);
+    if (task.status === "STOPPING" && !execution && !this.dag.isParentReserved(taskId) && !this.pendingHandoffs.has(taskId)) {
+      this.ledger.appendEvent({ taskId, eventType: "task.cancel_error",
+        payload: { message: "Exit is unconfirmed after restart; no live execution handle is available. The workspace remains locked." } });
+      return task;
+    }
+    const dagDone = this.dag.waitForParentIdle(taskId);
+    const children = this.ledger.listChildTasks(taskId).filter((child) =>
+      !["DONE", "CANCELLED", "FAILED", "READY_FOR_HUMAN"].includes(child.status) ||
+      this.activeExecutions.has(child.id),
+    );
+    const hasActiveWork = Boolean(execution) || this.dag.isParentReserved(taskId) || children.length > 0;
+    if (execution) execution.cancelReason = reason;
+    // Publish intent BEFORE abort/interrupt. Interrupt is best-effort and must not block other cancellations.
+    this.transitionTaskStatus(taskId, hasActiveWork ? "STOPPING" : "CANCELLED",
+      hasActiveWork ? task.activeRunId : null, hasActiveWork ? task.activeDriverId : null);
+    this.ledger.appendEvent({ taskId, eventType: "task.cancel_requested", payload: { reason, executionId: execution?.id } });
+    execution?.controller.abort();
     const active = this.activeAbortControllers.get(taskId);
     if (active) {
-      active.cancelledByUser = true;
       active.controller.abort();
-      await active.driver.interrupt?.(active.runId);
+      this.requestRunInterrupt(active);
     }
-
-    // Mark any currently RUNNING run record as INTERRUPTED immediately.
-    const now = Date.now();
-    for (const run of task.runs) {
-      if (run.status === "RUNNING") {
-        this.ledger.updateRun({
-          ...run,
-          status: "INTERRUPTED",
-          endedAt: now,
-          errorMessage: reason,
-        });
+    // Each recursive call publishes its signal synchronously before returning its quick acknowledgement.
+    await Promise.allSettled(children.map((child) => this.cancelTask(child.id, `Parent DAG ${taskId} cancelled: ${reason}`)));
+    if (!hasActiveWork) {
+      // Preserve the real cancellation event even for a pending task with no worker.
+      this.ledger.appendEvent({ taskId, eventType: "task.cancelled", payload: { reason } });
+      this.bus.emit({ type: "task.cancelled", taskId, timestamp: Date.now(), data: { reason } });
+      return this.requireTask(taskId);
+    }
+    const childStops = children.map((child) => this.stoppingTasks.get(child.id)?.done);
+    const stop = { reason, done: Promise.resolve() };
+    const stopped = Promise.allSettled([execution?.done, dagDone, ...childStops]).then(() => {
+      if (this.stoppingTasks.get(taskId) !== stop) return;
+      // A newly authorized execution may already have started after the old one settled.
+      if (this.requireTask(taskId).status === "STOPPING" && !this.activeExecutions.has(taskId)) {
+        this.finishCancellation(taskId, reason);
       }
-    }
-
-    this.transitionTaskStatus(taskId, "CANCELLED", null, null);
-    this.ledger.appendEvent({
-      taskId,
-      eventType: "task.cancelled",
-      payload: { reason },
-      createdAt: now,
+      this.stoppingTasks.delete(taskId);
     });
-    this.bus.emit({
-      type: "task.cancelled",
-      taskId,
-      timestamp: now,
-      data: { reason },
-    });
-
-    // If this is a DAG parent task, cascade cancellation to any non-terminal child tasks.
-    const children = this.ledger.listChildTasks(taskId);
-    for (const child of children) {
-      if (
-        child.status === "RUNNING" ||
-        child.status === "VERIFYING" ||
-        child.status === "HANDING_OFF" ||
-        child.status === "PENDING" ||
-        child.status === "BLOCKED" ||
-        child.status === "INTEGRATING"
-      ) {
-        await this.cancelTask(child.id, `Parent DAG ${taskId} cancelled: ${reason}`);
-      }
-    }
-
+    stop.done = stopped;
+    this.stoppingTasks.set(taskId, stop);
     return this.requireTask(taskId);
   }
 
   async cancelAll(reason = "Emergency stop all tasks"): Promise<string[]> {
-    const ids = new Set<string>(this.activeAbortControllers.keys());
-    for (const task of this.ledger.listTasks(50)) {
-      if (
-        task.status === "RUNNING" ||
-        task.status === "VERIFYING" ||
-        task.status === "HANDING_OFF" ||
-        task.status === "INTEGRATING"
-      ) {
-        ids.add(task.id);
-      }
+    this.stopAllVersion += 1;
+    const ids = new Set<string>(this.getActiveTaskIds());
+    for (const task of this.ledger.listTasks(Number.MAX_SAFE_INTEGER)) {
+      if (["RUNNING", "STOPPING", "VERIFYING", "HANDING_OFF", "INTEGRATING"].includes(task.status)) ids.add(task.id);
     }
-    const cancelled: string[] = [];
-    for (const id of ids) {
-      await this.cancelTask(id, reason);
-      cancelled.push(id);
-    }
-    return cancelled;
+    // An interrupt failure on one driver must never prevent stopping the remaining tasks.
+    await Promise.allSettled([...ids].map((id) => this.cancelTask(id, reason)));
+    return [...ids];
   }
 
   async mergeTask(
     taskId: string,
     options: { commitMessage?: string; cleanupAfterMerge?: boolean; force?: boolean } = {},
   ): Promise<{ result: MergeResult; task: TaskLedger }> {
+    return this.mutateTaskWorkspace(taskId, (signal) => this.mergeTaskOwned(taskId, options, signal));
+  }
+
+  private async mergeTaskOwned(taskId: string,
+    options: { commitMessage?: string; cleanupAfterMerge?: boolean; force?: boolean }, signal: AbortSignal): Promise<{ result: MergeResult; task: TaskLedger }> {
     const task = this.requireTask(taskId);
     if (
-      this.activeAbortControllers.has(taskId) ||
+      task.status === "STOPPING" ||
       task.status === "RUNNING" ||
       task.status === "VERIFYING" ||
       task.status === "HANDING_OFF" ||
@@ -781,7 +1090,7 @@ export class KovraOrchestrator {
       const verPayload = lastVer?.payload as VerificationResult | undefined;
       if (!verPayload || !verPayload.ok) {
         // Run objective verification right before merge if not yet green.
-        const freshVer = await this.verify(taskId, task.verifyCommand);
+        const freshVer = await this.verifyForOwner(taskId, task.verifyCommand);
         if (!freshVer.ok) {
           throw new Error(
             `Merge blocked by verification gate (\`${task.verifyCommand}\` exited ${freshVer.exitCode}). Fix failures or pass force=true.`,
@@ -793,6 +1102,7 @@ export class KovraOrchestrator {
     let commitMessage =
       options.commitMessage?.trim() || `feat(${task.id}): ${task.goal.slice(0, 80)}`;
     const preMergeSnapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
+    signal.throwIfAborted();
     try {
       const mergeHookCtx = await this.hooks.runBeforeMerge({
         task,
@@ -813,6 +1123,7 @@ export class KovraOrchestrator {
       throw err;
     }
 
+    signal.throwIfAborted();
     const result = await this.workspace.mergeWorktree({
       repoPath: task.repoPath,
       worktreePath: task.worktreePath,
@@ -848,18 +1159,23 @@ export class KovraOrchestrator {
    * working directory after capturing a Hidden-Ref safety checkpoint for 1-click revert.
    */
   async applyTaskToLocal(taskId: string): Promise<{ result: ApplyLocalResult; task: TaskLedger }> {
+    return this.mutateTaskWorkspace(taskId, (signal) => this.applyTaskToLocalOwned(taskId, signal));
+  }
+
+  private async applyTaskToLocalOwned(taskId: string, signal: AbortSignal): Promise<{ result: ApplyLocalResult; task: TaskLedger }> {
     const task = this.requireTask(taskId);
     if (!this.workspace.applyWorktreeToLocal) {
       throw new Error("Workspace adapter does not support applyWorktreeToLocal.");
     }
-    const result = await this.withInPlaceWriteLock(() =>
-      this.workspace.applyWorktreeToLocal!({
+    const result = await this.withInPlaceWriteLock(() => {
+      signal.throwIfAborted();
+      return this.workspace.applyWorktreeToLocal!({
         repoPath: task.repoPath,
         worktreePath: task.worktreePath,
         branchName: task.branchName,
         taskId: task.id,
-      }),
-    );
+      });
+    }, signal);
     this.ledger.appendEvent({
       taskId,
       eventType: "workspace.applied_local",
@@ -880,7 +1196,7 @@ export class KovraOrchestrator {
    * Reverts the local main repository back to a safety Hidden-Ref checkpoint captured before `applyTaskToLocal`.
    */
   async revertLocalApply(repoPath: string, checkpointRef: string): Promise<{ ok: boolean; error?: string }> {
-    return this.withInPlaceWriteLock(() => this.workspace.restoreCheckpoint(repoPath, checkpointRef));
+    return this.mutateWorkspacePaths([repoPath], () => this.withInPlaceWriteLock(() => this.workspace.restoreCheckpoint(repoPath, checkpointRef)));
   }
 
   /**
@@ -890,11 +1206,16 @@ export class KovraOrchestrator {
     taskId: string,
     branchName?: string,
   ): Promise<{ result: PromoteBranchResult; task: TaskLedger }> {
+    return this.mutateTaskWorkspace(taskId, (signal) => this.promoteTaskBranchOwned(taskId, branchName, signal));
+  }
+
+  private async promoteTaskBranchOwned(taskId: string, branchName: string | undefined, signal: AbortSignal): Promise<{ result: PromoteBranchResult; task: TaskLedger }> {
     const task = this.requireTask(taskId);
     if (!this.workspace.promoteDetachedToBranch) {
       throw new Error("Workspace adapter does not support promoteDetachedToBranch.");
     }
     const targetBranch = branchName?.trim() || `kovra/${task.id}`;
+    signal.throwIfAborted();
     const result = await this.workspace.promoteDetachedToBranch({
       repoPath: task.repoPath,
       worktreePath: task.worktreePath,
@@ -998,100 +1319,130 @@ export class KovraOrchestrator {
     pack: HandoffPack;
     task: TaskLedger;
   }> {
-    const task = await this.ensureTaskWorktree(taskId);
+    this.assertHandoffAvailable(taskId);
+    const previous = this.activeExecutions.get(taskId);
+    const reservation = {};
+    this.pendingHandoffs.set(taskId, reservation);
+    try {
+      if (previous) {
+        const expectedVersion = this.getCancellationVersion(taskId) + 1;
+        const allVersion = this.stopAllVersion;
+        await this.cancelTask(taskId, "Interrupted for manual handoff");
+        await previous.done;
+        if (this.getCancellationVersion(taskId) !== expectedVersion || this.stopAllVersion !== allVersion) {
+          throw new ExecutionCancelledError("Manual handoff cancelled while waiting for the previous execution to exit");
+        }
+      }
+      // The old execution has settled; transfer admission synchronously without opening a second writer.
+      this.pendingHandoffs.delete(taskId);
+      const result = await this.withTaskExecution(taskId, async (execution) => {
+        const task = await this.ensureTaskWorktree(taskId);
+        this.assertExecutionCurrent(execution);
+        const fromDriver = task.activeDriverId ?? task.runs.at(-1)?.driverId ?? "human";
 
-    const active = this.activeAbortControllers.get(taskId);
-    const fromDriver = active?.driver.profile.id ?? task.activeDriverId ?? task.runs.at(-1)?.driverId ?? "human";
-    if (active) {
-      active.controller.abort();
-      await active.driver.interrupt?.(active.runId);
-    }
+        this.transitionTaskStatus(taskId, "HANDING_OFF", null, null);
 
-    this.transitionTaskStatus(taskId, "HANDING_OFF", null, null);
+        const snapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
+        this.assertExecutionCurrent(execution);
+        const pack = await this.handoffCompiler.compile({
+          task: this.requireTask(taskId),
+          fromDriver,
+          toDriver: options.toDriver,
+          reason: options.reason ?? "MANUAL",
+          snapshot,
+          recentEvents: this.ledger.getTaskEvents(taskId, 50),
+          repoMemory: this.ledger.listMemory(task.repoPath, 15),
+          nextStepInstruction: options.nextStepInstruction,
+        });
+        this.assertExecutionCurrent(execution);
+        this.ledger.saveHandoff(pack);
 
-    const snapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
-    const pack = await this.handoffCompiler.compile({
-      task: this.requireTask(taskId),
-      fromDriver,
-      toDriver: options.toDriver,
-      reason: options.reason ?? "MANUAL",
-      snapshot,
-      recentEvents: this.ledger.getTaskEvents(taskId, 50),
-      repoMemory: this.ledger.listMemory(task.repoPath, 15),
-      nextStepInstruction: options.nextStepInstruction,
-    });
-    this.ledger.saveHandoff(pack);
+        this.bus.emit({
+          type: "handoff.compiled",
+          taskId,
+          driverId: fromDriver,
+          timestamp: Date.now(),
+          data: { handoffId: pack.id, fromDriver, toDriver: options.toDriver, reason: pack.reason },
+        });
 
-    this.bus.emit({
-      type: "handoff.compiled",
-      taskId,
-      driverId: fromDriver,
-      timestamp: Date.now(),
-      data: { handoffId: pack.id, fromDriver, toDriver: options.toDriver, reason: pack.reason },
-    });
+        if (options.resumeImmediately !== false) {
+          const updated = await this.runOwnedTask(taskId, {
+            driverId: options.toDriver,
+            role: options.role ?? "implement",
+            handoffPack: pack,
+            preferExcludeFirstAttempt: options.toDriver ? [] : [fromDriver],
+          }, execution);
+          return { pack, task: updated };
+        }
 
-    if (options.resumeImmediately !== false) {
-      const updated = await this.runTask(taskId, {
-        driverId: options.toDriver,
-        role: options.role ?? "implement",
-        handoffPack: pack,
-        preferExcludeFirstAttempt: options.toDriver ? [] : [fromDriver],
+        return { pack, task: this.requireTask(taskId) };
       });
-      return { pack, task: updated };
+      return { ...result, task: this.requireTask(taskId) };
+    } finally {
+      if (this.pendingHandoffs.get(taskId) === reservation) this.pendingHandoffs.delete(taskId);
     }
-
-    return { pack, task: this.requireTask(taskId) };
   }
 
   /**
    * Primitive 1: dispatch — assign a worker (with automatic Watchdog failover) for a focused instruction.
    */
   async dispatch(taskId: string, options: DispatchOptions = {}): Promise<TaskLedger> {
-    const task = await this.ensureTaskWorktree(taskId);
-    const hasPriorContext = task.runs.length > 0 || task.consultations.length > 0 || task.escalations.length > 0;
-    let handoffPack: HandoffPack | undefined;
+    try {
+      await this.withTaskExecution(taskId, async (execution) => {
+        const task = await this.ensureTaskWorktree(taskId);
+        this.assertExecutionCurrent(execution);
+        const hasPriorContext = task.runs.length > 0 || task.consultations.length > 0 || task.escalations.length > 0;
+        let handoffPack: HandoffPack | undefined;
 
-    if (hasPriorContext) {
-      const snapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
-      const consultNotes = task.consultations
-        .slice(-3)
-        .map((c) => `[Peer ${c.driverId}] Q: ${c.question}\nA: ${c.answer}`)
-        .join("\n\n");
-      const humanNotes = task.escalations
-        .filter((e) => e.status === "RESOLVED")
-        .map((e) => `[Human Answer] ${e.question} -> ${e.answer}`)
-        .join("\n");
+        if (hasPriorContext) {
+          const snapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
+          this.assertExecutionCurrent(execution);
+          const consultNotes = task.consultations
+            .slice(-3)
+            .map((c) => `[Peer ${c.driverId}] Q: ${c.question}\nA: ${c.answer}`)
+            .join("\n\n");
+          const humanNotes = task.escalations
+            .filter((e) => e.status === "RESOLVED")
+            .map((e) => `[Human Answer] ${e.question} -> ${e.answer}`)
+            .join("\n");
 
-      const combinedInstruction = [
-        options.instruction ?? "Continue advancing the task.",
-        consultNotes ? `Recent peer consultation notes:\n${consultNotes}` : "",
-        humanNotes ? `Human decisions:\n${humanNotes}` : "",
-      ]
-        .filter(Boolean)
-        .join("\n\n");
+          const combinedInstruction = [
+            options.instruction ?? "Continue advancing the task.",
+            consultNotes ? `Recent peer consultation notes:\n${consultNotes}` : "",
+            humanNotes ? `Human decisions:\n${humanNotes}` : "",
+          ]
+            .filter(Boolean)
+            .join("\n\n");
 
-      handoffPack = await this.handoffCompiler.compile({
-        task,
-        fromDriver: task.runs.at(-1)?.driverId ?? "router",
-        toDriver: options.driverId,
-        reason: "STAGE_TRANSITION",
-        snapshot,
-        recentEvents: this.ledger.getTaskEvents(taskId, 30),
-        repoMemory: this.ledger.listMemory(task.repoPath, 12),
-        nextStepInstruction: combinedInstruction,
+          handoffPack = await this.handoffCompiler.compile({
+            task,
+            fromDriver: task.runs.at(-1)?.driverId ?? "router",
+            toDriver: options.driverId,
+            reason: "STAGE_TRANSITION",
+            snapshot,
+            recentEvents: this.ledger.getTaskEvents(taskId, 30),
+            repoMemory: this.ledger.listMemory(task.repoPath, 12),
+            nextStepInstruction: combinedInstruction,
+          });
+          this.assertExecutionCurrent(execution);
+          this.ledger.saveHandoff(handoffPack);
+        }
+
+        return this.runOwnedTask(taskId, {
+          driverId: options.driverId,
+          role: options.role ?? "implement",
+          permissionMode: options.permissionMode,
+          handoffPack,
+          roleInstruction: !handoffPack ? options.instruction : undefined,
+          excludeDrivers: options.excludeDrivers,
+          skipAutoVerify: options.skipAutoVerify,
+          onDriverSelected: options.onDriverSelected,
+        }, execution);
       });
-      this.ledger.saveHandoff(handoffPack);
+    } catch (err) {
+      if (!(err instanceof ExecutionCancelledError)) throw err;
     }
-
-    return this.runTask(taskId, {
-      driverId: options.driverId,
-      role: options.role ?? "implement",
-      permissionMode: options.permissionMode,
-      handoffPack,
-      roleInstruction: !handoffPack ? options.instruction : undefined,
-      excludeDrivers: options.excludeDrivers,
-      skipAutoVerify: options.skipAutoVerify,
-    });
+    return this.requireTask(taskId);
   }
 
   /**
@@ -1351,45 +1702,57 @@ export class KovraOrchestrator {
    * Safe to invoke even while a background run is active (will not clobber RUNNING state).
    */
   async verify(taskId: string, command?: string): Promise<VerificationResult> {
+    this.assertNoWorkspaceMutation(this.requireTask(taskId));
+    return this.verifyForOwner(taskId, command);
+  }
+
+  async verifyDagParent(taskId: string, owner: object, command: string): Promise<VerificationResult> {
+    if (!this.dag.isParentOwner(taskId, owner)) throw new TaskBusyError(taskId);
+    return this.verifyForOwner(taskId, command, owner);
+  }
+
+  private async verifyForOwner(taskId: string, command?: string, owner?: object): Promise<VerificationResult> {
     const task = this.requireTask(taskId);
+    this.assertDagWorkspaceAvailable(task, owner);
+    if (task.status === "STOPPING") throw new TaskBusyError(taskId);
     const cmd = command ?? task.verifyCommand;
-    if (!cmd) {
-      throw new Error(`No verification command provided or configured for task ${taskId}`);
-    }
-
-    const isActivelyRunning = this.activeAbortControllers.has(taskId) || task.status === "RUNNING";
-    const priorStatus = task.status;
-
-    if (!isActivelyRunning) {
-      this.transitionTaskStatus(taskId, "VERIFYING", null, null);
-    }
-
-    const result = await this.workspace.runVerification(
-      task.worktreePath,
-      cmd,
-      undefined,
-      this.buildWorkspaceEnv(task),
-    );
-    this.ledger.appendEvent({
-      taskId,
-      eventType: "verification",
-      payload: result,
-    });
-    this.bus.emit({
-      type: "verification.completed",
-      taskId,
-      timestamp: result.ranAt,
-      data: { ok: result.ok, exitCode: result.exitCode, command: result.command },
-    });
-
-    if (!isActivelyRunning && !this.activeAbortControllers.has(taskId)) {
-      const nextStatus = priorStatus === "VERIFYING" || priorStatus === "PENDING"
-        ? (result.ok ? "READY_FOR_HUMAN" : "FAILED")
-        : priorStatus;
-      this.transitionTaskStatus(taskId, nextStatus, null, null);
-    }
-
-    return result;
+    if (!cmd) throw new Error(`No verification command provided or configured for task ${taskId}`);
+    const active = this.activeExecutions.get(taskId);
+    const verifyOwned = async (execution: TaskExecution, ownStatus: boolean): Promise<VerificationResult> => {
+      this.assertExecutionCurrent(execution);
+      const priorStatus = this.requireTask(taskId).status;
+      if (ownStatus) {
+        execution.phase = "verification";
+        this.transitionTaskStatus(taskId, "VERIFYING", null, null);
+      }
+      let result = await this.workspace.runVerification(task.worktreePath, cmd, undefined,
+        this.buildWorkspaceEnv(task), execution.controller.signal);
+      if (execution.controller.signal.aborted) {
+        return { ...result, ok: false, exitCode: -1,
+          stderr: `${result.stderr}\n${execution.cancelReason ?? "Verification cancelled"}`.trim() };
+      }
+      this.assertExecutionCurrent(execution);
+      this.ledger.appendEvent({ taskId, eventType: "verification", payload: result });
+      this.bus.emit({ type: "verification.completed", taskId, timestamp: result.ranAt,
+        data: { ok: result.ok, exitCode: result.exitCode, command: result.command } });
+      if (ownStatus) {
+        const nextStatus = priorStatus === "VERIFYING" || priorStatus === "PENDING"
+          ? (result.ok ? "READY_FOR_HUMAN" : "FAILED") : priorStatus;
+        if (nextStatus === "FAILED" && !result.ok) {
+          this.recordExecutionFailure(execution, new Error(`Verification failed: ${result.command} (exit ${result.exitCode})`));
+        } else {
+          // Keeping an earlier FAILED state is not evidence of a new failure.
+          this.transitionTaskStatus(taskId, nextStatus, null, null);
+        }
+      }
+      return result;
+    };
+    if (!active) return this.withTaskExecution(taskId, (execution) => verifyOwned(execution, true), { dagOwner: owner });
+    this.assertExecutionCurrent(active);
+    const operation = verifyOwned(active, false);
+    active.operations.add(operation);
+    try { return await operation; }
+    finally { active.operations.delete(operation); }
   }
 
   /**
@@ -1454,106 +1817,129 @@ export class KovraOrchestrator {
   }
 
   async runPipeline(taskId: string, stages: WorkflowStageSpec[]): Promise<TaskLedger> {
-    let task = this.requireTask(taskId);
-    let lastDriver: string | undefined;
+    try {
+      await this.withTaskExecution(taskId, async (execution) => {
+        let task = this.requireTask(taskId);
+        let lastDriver: string | undefined;
 
-    for (const stage of stages) {
-      const snapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
-      const pack = lastDriver
-        ? await this.handoffCompiler.compile({
-            task: this.requireTask(taskId),
-            fromDriver: lastDriver,
-            toDriver: stage.driverId,
-            reason: "STAGE_TRANSITION",
-            snapshot,
-            recentEvents: this.ledger.getTaskEvents(taskId, 40),
-            repoMemory: this.ledger.listMemory(task.repoPath, 15),
-            nextStepInstruction: stage.promptTemplate ?? `Execute stage "${stage.name}" as ${stage.role}.`,
-          })
-        : undefined;
+        for (const stage of stages) {
+          this.assertExecutionCurrent(execution);
+          const snapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
+          this.assertExecutionCurrent(execution);
+          const pack = lastDriver
+            ? await this.handoffCompiler.compile({
+                task: this.requireTask(taskId),
+                fromDriver: lastDriver,
+                toDriver: stage.driverId,
+                reason: "STAGE_TRANSITION",
+                snapshot,
+                recentEvents: this.ledger.getTaskEvents(taskId, 40),
+                repoMemory: this.ledger.listMemory(task.repoPath, 15),
+                nextStepInstruction: stage.promptTemplate ?? `Execute stage "${stage.name}" as ${stage.role}.`,
+              })
+            : undefined;
 
-      if (pack) {
-        this.ledger.saveHandoff(pack);
-      }
+          this.assertExecutionCurrent(execution);
+          if (pack) {
+            this.ledger.saveHandoff(pack);
+          }
 
-      task = await this.runTask(taskId, {
-        driverId: stage.driverId,
-        role: stage.role,
-        permissionMode: stage.permissionMode,
-        handoffPack: pack,
-        roleInstruction: stage.promptTemplate,
-        excludeDrivers: stage.excludeDrivers,
+          task = await this.runOwnedTask(taskId, {
+            driverId: stage.driverId,
+            role: stage.role,
+            permissionMode: stage.permissionMode,
+            handoffPack: pack,
+            roleInstruction: stage.promptTemplate,
+            excludeDrivers: stage.excludeDrivers,
+          }, execution);
+          this.assertExecutionCurrent(execution);
+
+          lastDriver = task.runs.at(-1)?.driverId;
+        }
+
       });
-
-      lastDriver = task.runs.at(-1)?.driverId;
+    } catch (err) {
+      if (!(err instanceof ExecutionCancelledError)) throw err;
     }
-
     return this.requireTask(taskId);
   }
 
   async runCrossReview(taskId: string, options: CrossReviewOptions = {}): Promise<TaskLedger> {
-    const task = this.requireTask(taskId);
-    const implementerId = options.implementerDriver ?? task.runs.at(-1)?.driverId;
-    const maxRounds = options.maxRounds ?? 2;
+    try {
+      await this.withTaskExecution(taskId, async (execution) => {
+        const task = this.requireTask(taskId);
+        const implementerId = options.implementerDriver ?? task.runs.at(-1)?.driverId;
+        const maxRounds = options.maxRounds ?? 2;
 
-    for (let round = 1; round <= maxRounds; round += 1) {
-      const currentTask = this.requireTask(taskId);
-      const snapshot = await this.workspace.captureSnapshot(currentTask.worktreePath, currentTask.branchName);
-      const reviewPack = await this.handoffCompiler.compile({
-        task: currentTask,
-        fromDriver: implementerId ?? "implementer",
-        toDriver: options.reviewerDriver,
-        reason: "STAGE_TRANSITION",
-        snapshot,
-        recentEvents: this.ledger.getTaskEvents(taskId, 30),
-        repoMemory: this.ledger.listMemory(currentTask.repoPath, 10),
-        nextStepInstruction:
-          "Perform a strict code review of the current workspace diff against the goal and acceptance criteria. " +
-          "Do NOT edit files. If everything is solid, include `[REVIEW_APPROVED]` in your final response. " +
-          "Otherwise include `[REVIEW_CHANGES_REQUESTED]` followed by concrete, actionable defects.",
+        for (let round = 1; round <= maxRounds; round += 1) {
+          this.assertExecutionCurrent(execution);
+          const currentTask = this.requireTask(taskId);
+          const snapshot = await this.workspace.captureSnapshot(currentTask.worktreePath, currentTask.branchName);
+          this.assertExecutionCurrent(execution);
+          const reviewPack = await this.handoffCompiler.compile({
+            task: currentTask,
+            fromDriver: implementerId ?? "implementer",
+            toDriver: options.reviewerDriver,
+            reason: "STAGE_TRANSITION",
+            snapshot,
+            recentEvents: this.ledger.getTaskEvents(taskId, 30),
+            repoMemory: this.ledger.listMemory(currentTask.repoPath, 10),
+            nextStepInstruction:
+              "Perform a strict code review of the current workspace diff against the goal and acceptance criteria. " +
+              "Do NOT edit files. If everything is solid, include `[REVIEW_APPROVED]` in your final response. " +
+              "Otherwise include `[REVIEW_CHANGES_REQUESTED]` followed by concrete, actionable defects.",
+          });
+          this.assertExecutionCurrent(execution);
+          this.ledger.saveHandoff(reviewPack);
+
+          await this.runOwnedTask(taskId, {
+            driverId: options.reviewerDriver,
+            role: "review",
+            permissionMode: "read-only",
+            handoffPack: reviewPack,
+            excludeDrivers: !options.reviewerDriver && implementerId ? [implementerId] : [],
+          }, execution);
+          this.assertExecutionCurrent(execution);
+
+          const afterReview = this.requireTask(taskId);
+          const reviewRun = afterReview.runs.at(-1);
+          const reviewSummary = reviewRun?.summary ?? "";
+
+          if (/\[REVIEW_APPROVED\]/i.test(reviewSummary) || !/\[REVIEW_CHANGES_REQUESTED\]/i.test(reviewSummary)) {
+            return afterReview;
+          }
+
+          const fixSnapshot = await this.workspace.captureSnapshot(afterReview.worktreePath, afterReview.branchName);
+          this.assertExecutionCurrent(execution);
+          const fixPack = await this.handoffCompiler.compile({
+            task: afterReview,
+            fromDriver: reviewRun?.driverId ?? "reviewer",
+            toDriver: implementerId,
+            reason: "REVIEW_FEEDBACK",
+            snapshot: fixSnapshot,
+            recentEvents: this.ledger.getTaskEvents(taskId, 30),
+            repoMemory: this.ledger.listMemory(afterReview.repoPath, 10),
+            nextStepInstruction: `Address the following cross-model code review findings (round ${round}/${maxRounds}):\n\n${reviewSummary}`,
+          });
+          this.assertExecutionCurrent(execution);
+          this.ledger.saveHandoff(fixPack);
+
+          await this.runOwnedTask(taskId, {
+            driverId: implementerId,
+            role: "fix",
+            handoffPack: fixPack,
+          }, execution);
+        }
+
       });
-      this.ledger.saveHandoff(reviewPack);
-
-      await this.runTask(taskId, {
-        driverId: options.reviewerDriver,
-        role: "review",
-        permissionMode: "read-only",
-        handoffPack: reviewPack,
-        excludeDrivers: !options.reviewerDriver && implementerId ? [implementerId] : [],
-      });
-
-      const afterReview = this.requireTask(taskId);
-      const reviewRun = afterReview.runs.at(-1);
-      const reviewSummary = reviewRun?.summary ?? "";
-
-      if (/\[REVIEW_APPROVED\]/i.test(reviewSummary) || !/\[REVIEW_CHANGES_REQUESTED\]/i.test(reviewSummary)) {
-        return afterReview;
-      }
-
-      const fixSnapshot = await this.workspace.captureSnapshot(afterReview.worktreePath, afterReview.branchName);
-      const fixPack = await this.handoffCompiler.compile({
-        task: afterReview,
-        fromDriver: reviewRun?.driverId ?? "reviewer",
-        toDriver: implementerId,
-        reason: "REVIEW_FEEDBACK",
-        snapshot: fixSnapshot,
-        recentEvents: this.ledger.getTaskEvents(taskId, 30),
-        repoMemory: this.ledger.listMemory(afterReview.repoPath, 10),
-        nextStepInstruction: `Address the following cross-model code review findings (round ${round}/${maxRounds}):\n\n${reviewSummary}`,
-      });
-      this.ledger.saveHandoff(fixPack);
-
-      await this.runTask(taskId, {
-        driverId: implementerId,
-        role: "fix",
-        handoffPack: fixPack,
-      });
+    } catch (err) {
+      if (!(err instanceof ExecutionCancelledError)) throw err;
     }
-
     return this.requireTask(taskId);
   }
 
   private async executeSingleRun(params: {
+    execution: TaskExecution;
     task: TaskLedger;
     driver: AgentDriver;
     role: AgentRole;
@@ -1566,6 +1952,7 @@ export class KovraOrchestrator {
     | { kind: "cancelled"; run: RunRecord; detail?: string }
     | { kind: "aborted"; run: RunRecord; detail?: string }
   > {
+    this.assertExecutionCurrent(params.execution);
     const runId = `run_${randomUUID().slice(0, 8)}`;
     const run: RunRecord = {
       id: runId,
@@ -1579,11 +1966,23 @@ export class KovraOrchestrator {
     };
 
     const controller = new AbortController();
-    this.activeAbortControllers.set(params.task.id, {
-      controller,
-      driver: params.driver,
-      runId,
-    });
+    const active = { controller, driver: params.driver, runId, execution: params.execution };
+    this.activeAbortControllers.set(params.task.id, active);
+    const onCancel = () => {
+      controller.abort();
+      this.requestRunInterrupt(active);
+    };
+    params.execution.controller.signal.addEventListener("abort", onCancel, { once: true });
+    const finishInterrupted = (): { kind: "cancelled" | "aborted"; run: RunRecord; detail: string } => {
+      run.status = "INTERRUPTED";
+      run.endedAt = Date.now();
+      run.errorMessage = params.execution.cancelReason ?? "Interrupted by orchestrator";
+      this.ledger.updateRun(run);
+      this.bus.emit({ type: "run.finished", taskId: params.task.id, runId,
+        driverId: params.driver.profile.id, timestamp: run.endedAt,
+        data: { status: run.status, summary: run.errorMessage } });
+      return { kind: params.execution.cancelReason !== undefined ? "cancelled" : "aborted", run, detail: run.errorMessage };
+    };
 
     this.ledger.createRun(run);
     this.transitionTaskStatus(params.task.id, "RUNNING", runId, params.driver.profile.id);
@@ -1594,7 +1993,7 @@ export class KovraOrchestrator {
       runId,
       driverId: params.driver.profile.id,
       timestamp: run.startedAt,
-      data: { role: params.role, handoffInId: params.handoffInId },
+      data: { role: params.role, handoffInId: params.handoffInId, executionId: params.execution.id },
     });
 
     const watchdog = new RunWatchdog(this.config.watchdog);
@@ -1603,7 +2002,7 @@ export class KovraOrchestrator {
       if (watchdog.isStalled()) {
         stalled = true;
         controller.abort();
-        void params.driver.interrupt?.(runId);
+        this.requestRunInterrupt(active);
       }
     }, Math.min(5000, Math.max(500, Math.floor(this.config.watchdog.stallTimeoutMs / 4))));
 
@@ -1620,18 +2019,7 @@ export class KovraOrchestrator {
             message: `kovra pre-run checkpoint ${runId} (${params.driver.profile.id}/${params.role})`,
           })
           .catch(() => ({ ok: false as const }));
-        if (controller.signal.aborted) {
-          const wasCancelled = this.activeAbortControllers.get(params.task.id)?.cancelledByUser === true;
-          run.status = "INTERRUPTED";
-          run.endedAt = Date.now();
-          run.errorMessage = wasCancelled ? "Cancelled by user" : "Interrupted by orchestrator";
-          if (!wasCancelled) {
-            this.ledger.updateRun(run);
-          }
-          return wasCancelled
-            ? { kind: "cancelled", run, detail: run.errorMessage }
-            : { kind: "aborted", run, detail: run.errorMessage };
-        }
+        if (controller.signal.aborted) return finishInterrupted();
         if (baseCp.ok && baseCp.ref) {
           run.baseCheckpointRef = baseCp.ref;
           this.ledger.updateRun(run);
@@ -1651,6 +2039,15 @@ export class KovraOrchestrator {
 
       for await (const event of stream) {
         this.recordNormalizedEvent(params.task.id, run, event);
+        if (controller.signal.aborted) {
+          if (event.type === "permission_request") await params.driver.respondPermission?.(runId, event.requestId, false);
+          if (event.type === "usage") {
+            run.usage.inputTokens += event.inputTokens;
+            run.usage.outputTokens += event.outputTokens;
+            run.usage.costUsd += event.costUsd ?? 0;
+          }
+          continue;
+        }
 
         if (event.type === "message") {
           lastMessage = event.text;
@@ -1693,6 +2090,7 @@ export class KovraOrchestrator {
           run.endedAt = Date.now();
           run.errorMessage = verdict.detail;
           await this.capturePostRunCheckpoint(params.task, run);
+          if (params.execution.cancelReason !== undefined) return finishInterrupted();
           this.ledger.updateRun(run);
 
           this.bus.emit({
@@ -1727,16 +2125,19 @@ export class KovraOrchestrator {
           run.endedAt = Date.now();
           run.errorMessage = verdict.detail;
           await this.capturePostRunCheckpoint(params.task, run);
+          if (params.execution.cancelReason !== undefined) return finishInterrupted();
           this.ledger.updateRun(run);
           return { kind: "aborted", run, detail: verdict.detail };
         }
       }
 
+      if (params.execution.cancelReason !== undefined) return finishInterrupted();
       if (stalled) {
         run.status = "FAILED_STALL";
         run.endedAt = Date.now();
         run.errorMessage = `Stalled for more than ${this.config.watchdog.stallTimeoutMs}ms`;
         await this.capturePostRunCheckpoint(params.task, run);
+        if (params.execution.cancelReason !== undefined) return finishInterrupted();
         this.ledger.updateRun(run);
         return {
           kind: "failover",
@@ -1747,23 +2148,13 @@ export class KovraOrchestrator {
         };
       }
 
-      if (controller.signal.aborted) {
-        const wasCancelled = this.activeAbortControllers.get(params.task.id)?.cancelledByUser === true;
-        run.status = "INTERRUPTED";
-        run.endedAt = Date.now();
-        run.errorMessage = wasCancelled ? "Cancelled by user" : "Interrupted by orchestrator";
-        if (wasCancelled) {
-          return { kind: "cancelled", run, detail: run.errorMessage };
-        }
-        await this.capturePostRunCheckpoint(params.task, run);
-        this.ledger.updateRun(run);
-        return { kind: "aborted", run, detail: run.errorMessage };
-      }
+      if (controller.signal.aborted) return finishInterrupted();
 
       run.status = "COMPLETED";
       run.endedAt = Date.now();
       run.summary = finalSummary || lastMessage || "Completed run.";
       await this.capturePostRunCheckpoint(params.task, run);
+      if (params.execution.cancelReason !== undefined) return finishInterrupted();
       this.ledger.updateRun(run);
 
       this.bus.emit({
@@ -1779,10 +2170,12 @@ export class KovraOrchestrator {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       run.endedAt = Date.now();
+      if (params.execution.cancelReason !== undefined) return finishInterrupted();
       if (stalled) {
         run.status = "FAILED_STALL";
         run.errorMessage = `Stalled for more than ${this.config.watchdog.stallTimeoutMs}ms`;
         await this.capturePostRunCheckpoint(params.task, run);
+        if (params.execution.cancelReason !== undefined) return finishInterrupted();
         this.ledger.updateRun(run);
         return {
           kind: "failover",
@@ -1792,20 +2185,11 @@ export class KovraOrchestrator {
           cooldownSec: 60,
         };
       }
-      if (controller.signal.aborted) {
-        const wasCancelled = this.activeAbortControllers.get(params.task.id)?.cancelledByUser === true;
-        run.status = "INTERRUPTED";
-        run.errorMessage = wasCancelled ? "Cancelled by user" : "Interrupted by orchestrator";
-        if (wasCancelled) {
-          return { kind: "cancelled", run, detail: run.errorMessage };
-        }
-        await this.capturePostRunCheckpoint(params.task, run);
-        this.ledger.updateRun(run);
-        return { kind: "aborted", run, detail: run.errorMessage };
-      }
+      if (controller.signal.aborted) return finishInterrupted();
       run.status = "FAILED_ERROR";
       run.errorMessage = message;
       await this.capturePostRunCheckpoint(params.task, run);
+      if (params.execution.cancelReason !== undefined) return finishInterrupted();
       this.ledger.updateRun(run);
       return {
         kind: "failover",
@@ -1816,12 +2200,13 @@ export class KovraOrchestrator {
       };
     } finally {
       clearInterval(stallTimer);
-      this.activeAbortControllers.delete(params.task.id);
+      params.execution.controller.signal.removeEventListener("abort", onCancel);
+      if (this.activeAbortControllers.get(params.task.id) === active) this.activeAbortControllers.delete(params.task.id);
     }
   }
 
   private async capturePostRunCheckpoint(task: TaskLedger, run: RunRecord): Promise<void> {
-    if (!task.worktreePath) return;
+    if (!task.worktreePath || this.activeExecutions.get(task.id)?.controller.signal.aborted) return;
     try {
       const cp = await this.workspace.captureCheckpoint({
         worktreePath: task.worktreePath,
@@ -1921,6 +2306,7 @@ export class KovraOrchestrator {
     if (task.worktreePath && existsSync(task.worktreePath)) {
       return task;
     }
+    this.assertDagWorkspaceAvailable(task);
     const parent = task.parentTaskId ? this.ledger.getTask(task.parentTaskId) : undefined;
     const baseBranch = parent?.branchName || undefined;
     const wt = await this.workspace.prepareWorktree(task.repoPath, task.id, baseBranch, {
@@ -1942,6 +2328,10 @@ export class KovraOrchestrator {
     activeRunId: string | null | undefined,
     activeDriverId: string | null | undefined,
   ): void {
+    const execution = this.activeExecutions.get(taskId);
+    if (execution?.cancelReason !== undefined && status !== "STOPPING" && status !== "CANCELLED") {
+      throw new ExecutionCancelledError(execution.cancelReason);
+    }
     this.ledger.updateTaskState(taskId, { status, activeRunId, activeDriverId });
     this.bus.emit({
       type: "task.status_changed",

@@ -142,6 +142,7 @@ const STATUS_ORDER: readonly string[] = [
   "PENDING",
   "BLOCKED",
   "RUNNING",
+  "STOPPING",
   "HANDING_OFF",
   "WAITING_APPROVAL",
   "VERIFYING",

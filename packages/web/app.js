@@ -38,6 +38,8 @@ const state = {
   threadAction: "dispatch", // "dispatch" | "handoff" | "consult"
   threadDriverId: "",
   threadRole: "implement",
+  composerPending: false,
+  composerInputVersion: 0,
 };
 
 const els = {
@@ -213,6 +215,7 @@ function isTaskActive(t) {
   return (
     t &&
     (t.status === "RUNNING" ||
+      t.status === "STOPPING" ||
       t.status === "VERIFYING" ||
       t.status === "HANDING_OFF" ||
       t.status === "INTEGRATING")
@@ -224,7 +227,7 @@ function isTaskArchived(t) {
 }
 
 function statusDotClass(status) {
-  if (status === "RUNNING" || status === "VERIFYING" || status === "HANDING_OFF" || status === "INTEGRATING") return "dot-run";
+  if (status === "RUNNING" || status === "STOPPING" || status === "VERIFYING" || status === "HANDING_OFF" || status === "INTEGRATING") return "dot-run";
   if (status === "READY_FOR_HUMAN" || status === "DONE") return "dot-ok";
   if (status === "WAITING_APPROVAL" || status === "BLOCKED" || status === "PENDING") return "dot-warn";
   if (status === "FAILED" || status === "CANCELLED") return "dot-err";
@@ -234,7 +237,7 @@ function statusDotClass(status) {
 function statusTagClass(status) {
   if (status === "READY_FOR_HUMAN" || status === "DONE" || status === "COMPLETED") return "tag-ok";
   if (status === "FAILED" || status === "CANCELLED" || status === "FAILED_QUOTA" || status === "FAILED_ERROR" || status === "INTERRUPTED") return "tag-err";
-  if (status === "RUNNING" || status === "VERIFYING" || status === "HANDING_OFF" || status === "INTEGRATING") return "tag-info";
+  if (status === "RUNNING" || status === "STOPPING" || status === "VERIFYING" || status === "HANDING_OFF" || status === "INTEGRATING") return "tag-info";
   return "tag-warn";
 }
 
@@ -243,6 +246,7 @@ function statusLabel(status) {
     PENDING: "待执行",
     BLOCKED: "等依赖",
     RUNNING: "运行中",
+    STOPPING: "正在停止",
     HANDING_OFF: "接力中",
     VERIFYING: "验证中",
     INTEGRATING: "合流中",
@@ -345,8 +349,10 @@ async function refreshAll(opts = {}) {
     if (!els.settingsModal.classList.contains("hidden")) {
       renderDriverList();
     }
+    return true;
   } catch (err) {
     appendEventLog(`[ui.error] ${err.message}`);
+    return false;
   }
 }
 
@@ -463,7 +469,7 @@ function renderSidebar() {
   els.fleetStatusDot.className = `status-dot ${availDrivers.length > 0 ? "dot-ok" : cooldownDrivers.length > 0 ? "dot-warn" : "dot-err"}`;
   els.fleetSummaryText.textContent =
     availDrivers.length > 0
-      ? `${availDrivers.map((d) => d.driverId).join(" · ")} 就绪`
+      ? `${availDrivers.map((d) => d.driverId).join(" · ")} 探测通过`
       : cooldownDrivers.length > 0
         ? `${cooldownDrivers.length} 引擎冷却中`
         : "检查引擎状态";
@@ -711,6 +717,7 @@ function renderInlineThreadRefCard(task) {
       </div>
     </div>
     ${liveLine}
+    ${task.status === "FAILED" && task.failure?.message ? `<div class="muted">失败原因：${esc(task.failure.message)}</div>` : ""}
   </div>`;
 }
 
@@ -990,7 +997,9 @@ function renderThreadView() {
 
   // Run switcher bar
   if (runs.length === 0) {
-    els.runSwitcher.innerHTML = `<span class="muted">工作区已就绪，尚无 Agent 运行记录。可在下方直接输入指令开始执行。</span>`;
+    els.runSwitcher.innerHTML = task.status === "FAILED"
+      ? `<span class="muted">任务未能启动 Agent，失败原因见下方。修正后可重新派发。</span>`
+      : `<span class="muted">工作区已就绪，尚无 Agent 运行记录。可在下方直接输入指令开始执行。</span>`;
   } else {
     els.runSwitcher.innerHTML =
       runs
@@ -1122,6 +1131,10 @@ function renderThreadView() {
         </div>`;
       })
       .join("")}</div>`);
+  }
+
+  if (task.status === "FAILED" && task.failure?.message) {
+    html.push(`<div class="thread-ref-card state-failed" style="cursor:default"><div class="muted">任务失败${task.failure.code ? ` · ${esc(task.failure.code)}` : ""}</div><div>${esc(task.failure.message)}</div></div>`);
   }
 
   if (isRunningNow) {
@@ -1392,6 +1405,7 @@ function driverOptionsHtml(selected) {
 }
 
 function renderComposer() {
+  syncComposerAvailability();
   const cfg = state.brainConfig;
   els.thinkingBar.classList.toggle("hidden", !(state.view === "brain" && cfg?.thinking));
 
@@ -1486,15 +1500,52 @@ window.openBrainView = switchToBrain;
 window.toggleDiff = () => toggleDiffPanel();
 
 // === Composer Submit ===
+function composerContext() {
+  return `${state.view}:${state.view === "thread" ? state.selectedTaskId : ""}:${state.view === "thread" ? state.threadAction : ""}`;
+}
+
+function isComposerStopping() {
+  return state.view === "thread" && state.threadAction !== "consult" &&
+    state.tasksById[state.selectedTaskId]?.status === "STOPPING";
+}
+
+function syncComposerAvailability() {
+  els.btnSend.disabled = state.composerPending || isComposerStopping();
+}
+
+async function refreshAfterSubmission(opts = {}) {
+  if (await refreshAll(opts) === false) throw new Error("暂时无法刷新界面");
+}
+
 async function submitComposer(rawText) {
   const text = rawText.trim();
-  if (!text) return;
-  els.composerInput.value = "";
-  autoGrowInput();
-  els.btnSend.disabled = true;
+  if (!text || state.composerPending) return;
+  if (isComposerStopping()) {
+    showToast("任务正在停止，请等待执行退出后再派发", "info");
+    return;
+  }
+  const context = composerContext();
+  const inputSnapshot = els.composerInput.value;
+  const inputVersion = state.composerInputVersion;
+  const view = state.view;
+  const tid = state.selectedTaskId;
+  const action = state.threadAction;
+  let accepted = false;
+  const sameContext = () => composerContext() === context;
+  const accept = () => {
+    accepted = true;
+    // A quick prompt, a new draft, or another view must never be cleared by this request.
+    if (sameContext() && state.composerInputVersion === inputVersion &&
+        els.composerInput.value === inputSnapshot && inputSnapshot.trim() === text) {
+      els.composerInput.value = "";
+      autoGrowInput();
+    }
+  };
+  state.composerPending = true;
+  syncComposerAvailability();
 
   try {
-    if (state.view === "brain") {
+    if (view === "brain") {
       els.thinkingBar.classList.remove("hidden");
       els.thinkingText.textContent = "Super Brain 思考中...";
       const prefHint =
@@ -1502,11 +1553,12 @@ async function submitComposer(rawText) {
           ? ""
           : `\n\n[UI Workspace Preference: ${state.brainModePref}]`;
       await api("/brain/chat", { method: "POST", body: JSON.stringify({ message: `${text}${prefHint}` }) });
-      await refreshAll({ scrollToBottom: true });
+      accept();
+      await refreshAfterSubmission({ scrollToBottom: sameContext() });
       return;
     }
 
-    if (state.view === "new") {
+    if (view === "new") {
       const isDetached = state.newMode === "isolated-detached";
       const workspaceMode = isDetached ? "isolated" : state.newMode;
       const res = await api("/tasks", {
@@ -1520,16 +1572,17 @@ async function submitComposer(rawText) {
           autoRun: true,
         }),
       });
-      showToast(`已创建工作区 ${res.task.id} 并启动执行`, "ok");
-      await refreshAll();
-      await window.openThread(res.task.id);
+      accept();
+      showToast(`已创建工作区 ${res.task.id}，执行请求已受理`, "ok");
+      await refreshAfterSubmission();
+      if (sameContext() && state.composerInputVersion === inputVersion) {
+        await window.openThread(res.task.id);
+      }
       return;
     }
 
-    // Thread view actions
-    const tid = state.selectedTaskId;
     if (!tid) return;
-    if (state.threadAction === "dispatch") {
+    if (action === "dispatch") {
       await api(`/tasks/${encodeURIComponent(tid)}/dispatch`, {
         method: "POST",
         body: JSON.stringify({
@@ -1539,10 +1592,11 @@ async function submitComposer(rawText) {
           async: true,
         }),
       });
-      showToast(`已向 ${tid} 派发下一步执行`, "ok");
-      await refreshAll();
-      await loadThreadData(tid);
-    } else if (state.threadAction === "handoff") {
+      accept();
+      showToast(`已向 ${tid} 提交下一步执行请求`, "ok");
+      await refreshAfterSubmission();
+      if (sameContext()) await loadThreadData(tid);
+    } else if (action === "handoff") {
       await api(`/tasks/${encodeURIComponent(tid)}/handoff`, {
         method: "POST",
         body: JSON.stringify({
@@ -1551,10 +1605,11 @@ async function submitComposer(rawText) {
           async: true,
         }),
       });
-      showToast(`已触发 ${tid} 跨引擎接力`, "ok");
-      await refreshAll();
-      await loadThreadData(tid);
-    } else if (state.threadAction === "consult") {
+      accept();
+      showToast(`已提交 ${tid} 跨引擎接力请求`, "ok");
+      await refreshAfterSubmission();
+      if (sameContext()) await loadThreadData(tid);
+    } else if (action === "consult") {
       els.thinkingBar.classList.remove("hidden");
       els.thinkingText.textContent = "正在请求异构 Peer 审查...";
       const res = await api(`/tasks/${encodeURIComponent(tid)}/consult`, {
@@ -1564,15 +1619,19 @@ async function submitComposer(rawText) {
           question: text,
         }),
       });
+      accept();
       showToast(`收到 ${res.consultation?.driverId || "Peer"} 审查回复`, "ok");
-      await refreshAll();
-      await loadThreadData(tid);
+      await refreshAfterSubmission();
+      if (sameContext()) await loadThreadData(tid);
     }
   } catch (err) {
-    showToast(`操作失败：${err.message}`, "err", 5000);
+    showToast(accepted
+      ? `请求已受理，但界面刷新失败，请刷新查看，勿重复提交：${err.message}`
+      : `发送失败：${err.message}`, accepted ? "info" : "err", 5000);
   } finally {
-    els.btnSend.disabled = false;
-    els.thinkingBar.classList.add("hidden");
+    state.composerPending = false;
+    syncComposerAvailability();
+    els.thinkingBar.classList.toggle("hidden", !(state.view === "brain" && state.brainConfig?.thinking));
   }
 }
 
@@ -1582,21 +1641,44 @@ window.sendQuickPrompt = (text) => void submitComposer(text);
 window.cancelTask = async (taskId) => {
   const ok = await openActionModal({
     title: "停止任务",
-    desc: `确定立即中断工作区 ${taskId} 的后台运行进程吗？`,
+    desc: `向工作区 ${taskId} 发送停止请求？执行退出前将保持“正在停止”。`,
     confirmLabel: "确认停止",
   });
   if (!ok) return;
+  let accepted = false;
   try {
-    await api(`/tasks/${encodeURIComponent(taskId)}/cancel`, {
+    const res = await api(`/tasks/${encodeURIComponent(taskId)}/cancel`, {
       method: "POST",
       body: JSON.stringify({ reason: "Stopped from Web UI" }),
     });
-    showToast(`已停止 ${taskId}`, "ok");
-    await refreshAll();
+    accepted = true;
+    if (res.task) state.tasksById[taskId] = res.task;
+    syncComposerAvailability();
+    showToast(res.task?.status === "CANCELLED" ? `已停止 ${taskId}` : `正在停止 ${taskId}，等待执行退出`,
+      res.task?.status === "CANCELLED" ? "ok" : "info");
+    await refreshAfterSubmission();
   } catch (err) {
-    showToast(`停止失败：${err.message}`, "err");
+    showToast(accepted ? `停止请求已受理，但界面刷新失败：${err.message}` : `停止请求失败：${err.message}`, "err");
   }
 };
+
+async function stopAllTasks() {
+  const ok = await openActionModal({
+    title: "紧急停止全部任务",
+    desc: "向当前所有运行中的后台 Worker 发送停止请求？执行退出前将保持“正在停止”。",
+    confirmLabel: "全部急停",
+  });
+  if (!ok) return;
+  let accepted = false;
+  try {
+    await api("/tasks/cancel-all", { method: "POST", body: "{}" });
+    accepted = true;
+    showToast("已发送全部任务停止请求，正在等待执行退出", "info");
+    await refreshAfterSubmission();
+  } catch (err) {
+    showToast(accepted ? `停止请求已受理，但界面刷新失败：${err.message}` : `停止请求失败：${err.message}`, "err");
+  }
+}
 
 window.applyTaskToLocal = async (taskId) => {
   const ok = await openActionModal({
@@ -1778,14 +1860,19 @@ function renderDriverList() {
   els.driverList.innerHTML = state.drivers
     .map((d) => {
       const cls = d.inCooldown ? "tag-warn" : d.available ? "tag-ok" : "tag-err";
-      const label = d.inCooldown ? "冷却中" : d.available ? "就绪" : "不可用";
+      const label = d.inCooldown ? "冷却中" : d.available ? "探测通过" : d.probeStatus === "timeout" ? "探测超时" : d.probeStatus === "error" ? "探测异常" : "不可用";
       const st = stats[d.driverId];
       const line = st ? `累计 ${st.total} 次（成功 ${st.ok} · 429 ${st.quota} · ${fmtTokens(st.tok)} tok）` : "暂无运行记录";
+      const recent = d.lastExecution
+        ? `最近运行 ${d.lastExecution.runId}：${d.lastExecution.status}`
+        : "尚无真实任务运行记录";
       return `<div class="driver-row">
         <div>
           <div style="font-family:var(--mono);font-size:12.5px;font-weight:600">${esc(d.driverId)}</div>
           <div class="muted">${esc(d.protocol)} · ${esc(d.version || d.reason || "")}</div>
           <div class="muted">${line}</div>
+          <div class="muted">${esc(recent)}</div>
+          ${d.available ? '<div class="muted">探测通过仅表示驱动检查通过，不代表连接或任务执行已验证。</div>' : ""}
         </div>
         <div style="display:flex;align-items:center;gap:6px">
           <span class="status-tag ${cls}">${label}</span>
@@ -1870,7 +1957,10 @@ function autoGrowInput() {
   els.composerInput.style.height = `${Math.min(180, els.composerInput.scrollHeight)}px`;
 }
 
-els.composerInput.addEventListener("input", autoGrowInput);
+els.composerInput.addEventListener("input", () => {
+  state.composerInputVersion += 1;
+  autoGrowInput();
+});
 els.composerInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
@@ -1945,17 +2035,7 @@ els.btnResetBrain.addEventListener("click", async () => {
   await refreshAll({ scrollToBottom: true });
 });
 
-els.btnStopAll.addEventListener("click", async () => {
-  const ok = await openActionModal({
-    title: "紧急停止全部任务",
-    desc: "立即中断当前所有运行中的后台 Worker 进程吗？",
-    confirmLabel: "全部急停",
-  });
-  if (!ok) return;
-  await api("/tasks/cancel-all", { method: "POST", body: "{}" });
-  showToast("已急停所有运行中任务", "ok");
-  await refreshAll();
-});
+els.btnStopAll.addEventListener("click", () => void stopAllTasks());
 
 els.btnOpenFleet.addEventListener("click", () => void openSettings("fleet"));
 els.btnOpenSettings.addEventListener("click", () => void openSettings("brain"));
@@ -2089,7 +2169,7 @@ function connectSse() {
 
   const types = [
     "brain.status", "brain.message", "brain.tool_call", "brain.error", "brain.compacted",
-    "task.created", "task.status_changed", "task.cancelled", "task.recovered", "task.merged",
+    "task.created", "task.status_changed", "task.failed", "routing.selected", "task.cancelled", "task.recovered", "task.merged",
     "workspace.applied_local", "workspace.branch_created", "workspace.auto_cleaned",
     "dag.created", "dag.node_unblocked", "dag.node_integrated", "dag.merge_conflict",
     "dag.conflict_resolved", "dag.completed", "dag.failed",

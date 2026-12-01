@@ -14,6 +14,7 @@ import {
   resolveBinary,
   spawnCrossPlatform,
   terminateProcess,
+  waitForProcessExit,
 } from "./process-utils.ts";
 
 export interface DshDriverOptions {
@@ -30,7 +31,7 @@ export class DshDriver implements AgentDriver {
   private readonly profileName: string;
   private readonly extraArgs: string[];
   private readonly acpDelegate?: AcpAgentDriver;
-  private readonly activeProcesses = new Map<string, () => void>();
+  private readonly activeProcesses = new Map<string, () => Promise<void>>();
 
   constructor(options: DshDriverOptions = {}) {
     this.mode = options.mode ?? "acp";
@@ -90,10 +91,11 @@ export class DshDriver implements AgentDriver {
       await this.acpDelegate.interrupt(runId);
       return;
     }
-    this.activeProcesses.get(runId)?.();
+    await this.activeProcesses.get(runId)?.();
   }
 
   async *startRun(input: WorkerRunInput): AsyncIterable<NormalizedAgentEvent> {
+    if (input.signal.aborted) return;
     if (this.acpDelegate) {
       yield* this.acpDelegate.startRun(input);
       return;
@@ -105,16 +107,19 @@ export class DshDriver implements AgentDriver {
       return;
     }
 
+    if (input.signal.aborted) return;
+
     const args = ["--profile", this.profileName, ...this.extraArgs, input.prompt];
     const child = spawnCrossPlatform(binaryPath, args, {
       cwd: input.worktreePath,
       env: input.env ? { ...process.env, ...input.env } : undefined,
     });
     const queue = new AsyncEventQueue<NormalizedAgentEvent>();
+    const closed = waitForProcessExit(child);
 
-    const kill = (): void => {
-      this.activeProcesses.delete(input.runId);
+    const kill = (): Promise<void> => {
       terminateProcess(child);
+      return waitForProcessExit(child);
     };
     this.activeProcesses.set(input.runId, kill);
     input.signal.addEventListener("abort", kill, { once: true });
@@ -146,7 +151,6 @@ export class DshDriver implements AgentDriver {
     });
 
     child.on("close", (code) => {
-      this.activeProcesses.delete(input.runId);
       if (input.signal.aborted) {
         queue.close();
         return;
@@ -168,13 +172,21 @@ export class DshDriver implements AgentDriver {
     });
 
     child.on("error", (err) => {
-      this.activeProcesses.delete(input.runId);
       queue.push({ type: "error", fatal: true, message: err.message });
       queue.close();
     });
 
-    for await (const event of queue) {
-      yield event;
+    try {
+      for await (const event of queue) {
+        yield event;
+      }
+    } finally {
+      input.signal.removeEventListener("abort", kill);
+      if (input.signal.aborted || (child.exitCode === null && child.signalCode === null)) terminateProcess(child);
+      await closed;
+      await waitForProcessExit(child);
+      this.activeProcesses.delete(input.runId);
+      rl.close();
     }
   }
 }

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
-import type { KovraOrchestrator } from "./orchestrator.ts";
+import type { KovraOrchestrator, RunTaskOptions } from "./orchestrator.ts";
 import type { AgentRole, RoutingPolicy, TaskLedger } from "./types.ts";
 
 export interface DagNodeInput {
@@ -142,6 +142,12 @@ export class KovraDagScheduler {
   private readonly integrationQueues = new Map<string, Promise<void>>();
   private readonly activeDagRuns = new Map<string, Promise<DagExecutionResult>>();
   private readonly pumpWakeups = new Map<string, () => void>();
+  private readonly parentOwners = new Map<string, {
+    token: object;
+    references: number;
+    done: Promise<void>;
+    finish: () => void;
+  }>();
 
   constructor(orchestrator: KovraOrchestrator) {
     this.orchestrator = orchestrator;
@@ -149,6 +155,60 @@ export class KovraDagScheduler {
 
   isDagActive(parentTaskId: string): boolean {
     return this.activeDagRuns.has(parentTaskId);
+  }
+
+  getReservedParentTaskIds(): string[] {
+    return [...this.parentOwners.keys()];
+  }
+
+  isParentReserved(parentTaskId: string): boolean {
+    return this.parentOwners.has(parentTaskId);
+  }
+
+  isParentOwner(parentTaskId: string, token?: object): boolean {
+    return token !== undefined && this.parentOwners.get(parentTaskId)?.token === token;
+  }
+
+  async waitForParentIdle(parentTaskId: string): Promise<void> {
+    await this.parentOwners.get(parentTaskId)?.done;
+  }
+
+  private reserveParent(parentTaskId: string): () => void {
+    let owner = this.parentOwners.get(parentTaskId);
+    if (!owner) {
+      this.orchestrator.assertTaskAvailable(parentTaskId);
+      let finish!: () => void;
+      owner = { token: {}, references: 0,
+        done: new Promise<void>((resolve) => { finish = resolve; }), finish: () => finish() };
+      this.parentOwners.set(parentTaskId, owner);
+    }
+    owner.references += 1;
+    const current = owner;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      if (--current.references === 0) {
+        this.parentOwners.delete(parentTaskId);
+        current.finish();
+      }
+    };
+  }
+
+  private runParentTask(parentTaskId: string, options: RunTaskOptions): Promise<TaskLedger> {
+    const owner = this.parentOwners.get(parentTaskId);
+    if (!owner) throw new Error(`DAG parent is not reserved: ${parentTaskId}`);
+    return this.orchestrator.runDagParentTask(parentTaskId, owner.token, options);
+  }
+
+  private verifyParent(parentTaskId: string, command: string) {
+    const owner = this.parentOwners.get(parentTaskId);
+    if (!owner) throw new Error(`DAG parent is not reserved: ${parentTaskId}`);
+    return this.orchestrator.verifyDagParent(parentTaskId, owner.token, command);
+  }
+
+  async waitForIdle(parentTaskId: string): Promise<void> {
+    await this.activeDagRuns.get(parentTaskId)?.catch(() => undefined);
   }
 
   /**
@@ -177,9 +237,12 @@ export class KovraDagScheduler {
     }
 
     const parentTaskId = child.parentTaskId;
-    await this.enqueueParentIntegration(parentTaskId, () =>
-      this.integrateChildIntoParent(parentTaskId, childTaskId),
-    );
+    const release = this.reserveParent(parentTaskId);
+    try {
+      await this.enqueueParentIntegration(parentTaskId, () =>
+        this.integrateChildIntoParent(parentTaskId, childTaskId),
+      );
+    } finally { release(); }
 
     const updatedChild = this.orchestrator.ledger.getTask(childTaskId);
     const integrated = Boolean(updatedChild && isChildIntegrated(updatedChild));
@@ -304,7 +367,7 @@ export class KovraDagScheduler {
       total: children.length,
       integrated: children.filter((c) => isChildIntegrated(c)).length,
       running: children.filter(
-        (c) => c.status === "RUNNING" || c.status === "VERIFYING" || c.status === "HANDING_OFF",
+        (c) => c.status === "RUNNING" || c.status === "STOPPING" || c.status === "VERIFYING" || c.status === "HANDING_OFF",
       ).length,
       blocked: children.filter((c) => c.status === "BLOCKED").length,
       pending: children.filter((c) => c.status === "PENDING").length,
@@ -324,14 +387,18 @@ export class KovraDagScheduler {
     if (existing) {
       return existing;
     }
-    const runPromise = this.executeDagInternal(parentTaskId).finally(() => {
+    const release = this.reserveParent(parentTaskId);
+    const cancellationVersion = this.orchestrator.getCancellationVersion(parentTaskId);
+    // Reserve synchronously, before status events or async preparation can reenter admission.
+    const runPromise = Promise.resolve().then(() => this.executeDagInternal(parentTaskId, cancellationVersion)).finally(() => {
       this.activeDagRuns.delete(parentTaskId);
+      release();
     });
     this.activeDagRuns.set(parentTaskId, runPromise);
     return runPromise;
   }
 
-  private async executeDagInternal(parentTaskId: string): Promise<DagExecutionResult> {
+  private async executeDagInternal(parentTaskId: string, cancellationVersion: number): Promise<DagExecutionResult> {
     const initialParent = this.orchestrator.ledger.getTask(parentTaskId);
     if (!initialParent) {
       throw new Error(`DAG parent task not found: ${parentTaskId}`);
@@ -340,11 +407,14 @@ export class KovraDagScheduler {
     const runningIds = new Set<string>();
     const inflight = new Set<Promise<void>>();
 
-    this.setTaskStatus(parentTaskId, "INTEGRATING");
+    if (this.orchestrator.getCancellationVersion(parentTaskId) !== cancellationVersion || initialParent.status === "STOPPING") {
+      return this.finalizeDag(parentTaskId);
+    }
+    this.setTaskStatus(parentTaskId, "INTEGRATING", true);
 
     const launchReadyNodes = (): void => {
       const parent = this.orchestrator.ledger.getTask(parentTaskId);
-      if (!parent || parent.status === "CANCELLED" || parent.status === "WAITING_APPROVAL") {
+      if (!parent || parent.status === "CANCELLED" || parent.status === "STOPPING" || parent.status === "WAITING_APPROVAL") {
         return;
       }
 
@@ -383,7 +453,7 @@ export class KovraDagScheduler {
               payload: { message: msg, fatal: true },
             });
             const latest = this.orchestrator.ledger.getTask(child.id);
-            if (latest && latest.status !== "CANCELLED") {
+            if (latest && latest.status !== "CANCELLED" && latest.status !== "STOPPING") {
               this.setTaskStatus(child.id, "FAILED");
             }
           })
@@ -429,6 +499,13 @@ export class KovraDagScheduler {
     const parent = this.orchestrator.ledger.getTask(parentTaskId);
     const child = this.orchestrator.ledger.getTask(childTaskId);
     if (!parent || !child) return;
+    const parentVersion = this.orchestrator.getCancellationVersion(parentTaskId);
+    const childVersion = this.orchestrator.getCancellationVersion(childTaskId);
+    const cancelled = () => this.orchestrator.getCancellationVersion(parentTaskId) !== parentVersion ||
+      this.orchestrator.getCancellationVersion(childTaskId) !== childVersion ||
+      ["STOPPING", "CANCELLED"].includes(this.orchestrator.ledger.getTask(parentTaskId)?.status ?? "") ||
+      ["STOPPING", "CANCELLED"].includes(this.orchestrator.ledger.getTask(childTaskId)?.status ?? "");
+    if (cancelled()) return;
 
     // 1. Lazily create the child's isolated worktree branching from the LATEST parent integration HEAD.
     //    Serialized per parent repo to avoid concurrent `.git/*.lock` collisions on Windows when multiple roots launch together.
@@ -436,7 +513,7 @@ export class KovraDagScheduler {
       await this.enqueueParentIntegration(parentTaskId, async () => {
         const freshChild = this.orchestrator.ledger.getTask(childTaskId);
         const freshParent = this.orchestrator.ledger.getTask(parentTaskId);
-        if (!freshChild || !freshParent) return;
+        if (!freshChild || !freshParent || cancelled()) return;
         if (freshChild.worktreePath && existsSync(freshChild.worktreePath)) return;
         const wt = await this.orchestrator.workspace.prepareWorktree(
           freshParent.repoPath,
@@ -452,6 +529,8 @@ export class KovraDagScheduler {
       });
     }
 
+    if (cancelled()) return;
+
     // 2. Build concise upstream sibling context so downstream workers understand integrated code.
     const upstreamInstruction = this.buildUpstreamContextInstruction(parentTaskId, childTaskId, depTaskIds);
 
@@ -462,7 +541,7 @@ export class KovraDagScheduler {
       roleInstruction: upstreamInstruction,
     });
 
-    if (finished.status !== "READY_FOR_HUMAN") {
+    if (cancelled() || finished.status !== "READY_FOR_HUMAN") {
       return;
     }
 
@@ -487,9 +566,17 @@ export class KovraDagScheduler {
     const parent = this.orchestrator.ledger.getTask(parentTaskId);
     const child = this.orchestrator.ledger.getTask(childTaskId);
     if (!parent || !child) return;
-    if (parent.status === "CANCELLED" || parent.status === "WAITING_APPROVAL") return;
+    if (parent.status === "CANCELLED" || parent.status === "STOPPING" || parent.status === "WAITING_APPROVAL") return;
+    const parentVersion = this.orchestrator.getCancellationVersion(parentTaskId);
+    const childVersion = this.orchestrator.getCancellationVersion(childTaskId);
+    const cancelled = () => this.orchestrator.getCancellationVersion(parentTaskId) !== parentVersion ||
+      this.orchestrator.getCancellationVersion(childTaskId) !== childVersion ||
+      ["STOPPING", "CANCELLED"].includes(this.orchestrator.ledger.getTask(parentTaskId)?.status ?? "") ||
+      ["STOPPING", "CANCELLED"].includes(this.orchestrator.ledger.getTask(childTaskId)?.status ?? "");
 
     this.setTaskStatus(parentTaskId, "INTEGRATING");
+    // Status listeners can synchronously cancel the parent before Git starts.
+    if (cancelled()) return;
 
     const label = child.dagKey ? `${child.dagKey} (${child.id})` : child.id;
     const commitMessage = `kovra: integrate ${label} - ${child.goal.slice(0, 72)}`;
@@ -504,6 +591,11 @@ export class KovraDagScheduler {
       keepConflictState: true,
       cleanupSourceWorktree: true,
     });
+
+    if (cancelled()) {
+      if (res.conflict) await this.orchestrator.workspace.abortMergeInWorktree(parent.worktreePath, { recoveryTaskId: parent.id });
+      return;
+    }
 
     if (res.ok) {
       this.orchestrator.ledger.updateTaskState(child.id, {
@@ -555,13 +647,23 @@ export class KovraDagScheduler {
       },
     });
 
-    const resolved = await this.resolveConflictWithWorker(parent, child, conflictedFiles, commitMessage);
+    let resolved: { ok: boolean; mergedCommit?: string; error?: string };
+    try {
+      resolved = await this.resolveConflictWithWorker(parent, child, conflictedFiles, commitMessage);
+    } catch (error) {
+      resolved = { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+    if (cancelled()) {
+      await this.orchestrator.workspace.abortMergeInWorktree(parent.worktreePath, { recoveryTaskId: parent.id });
+      return;
+    }
     if (resolved.ok) {
       await this.orchestrator.workspace.removeWorktree(
         parent.repoPath,
         child.worktreePath,
         child.branchName,
       );
+      if (cancelled()) return;
       this.orchestrator.ledger.updateTaskState(child.id, {
         status: "DONE",
         activeRunId: null,
@@ -600,8 +702,10 @@ export class KovraDagScheduler {
     }
 
     // Auto-resolution failed: cleanly abort merge so parent worktree stays healthy, then escalate.
-    await this.orchestrator.workspace.abortMergeInWorktree(parent.worktreePath);
+    await this.orchestrator.workspace.abortMergeInWorktree(parent.worktreePath, { recoveryTaskId: parent.id });
+    if (cancelled()) return;
     this.setTaskStatus(child.id, "FAILED");
+    if (cancelled()) return;
     this.orchestrator.escalate(parentTaskId, {
       question: `Automatic merge conflict resolution failed while integrating subtask "${label}" into ${parent.branchName}. Conflicted files: ${conflictedFiles.join(", ") || "(unknown)"}. Reason: ${resolved.error ?? "unknown"}. How should we proceed?`,
       reason: `DAG merge conflict unresolved for ${child.id}`,
@@ -651,13 +755,13 @@ export class KovraDagScheduler {
       .filter(Boolean)
       .join("\n");
 
-    const fixOutcome = await this.orchestrator.runTask(parent.id, {
+    const fixOutcome = await this.runParentTask(parent.id, {
       role: "fix",
       roleInstruction: conflictInstruction,
       skipAutoVerify: true,
     });
 
-    if (fixOutcome.status === "FAILED" || fixOutcome.status === "CANCELLED") {
+    if (fixOutcome.status !== "READY_FOR_HUMAN") {
       return { ok: false, error: `Conflict-resolution worker ended with status=${fixOutcome.status}` };
     }
 
@@ -681,8 +785,15 @@ export class KovraDagScheduler {
     const blockedTaskIds = children
       .filter((c) => c.status === "BLOCKED" || c.status === "PENDING")
       .map((c) => c.id);
+    const cancellationVersion = this.orchestrator.getCancellationVersion(parentTaskId);
+    const stopped = () => this.orchestrator.getCancellationVersion(parentTaskId) !== cancellationVersion ||
+      ["STOPPING", "CANCELLED", "WAITING_APPROVAL"].includes(this.orchestrator.ledger.getTask(parentTaskId)?.status ?? "");
+    const unfinished = (): DagExecutionResult => ({
+      parentTask: this.orchestrator.ledger.getTask(parentTaskId)!, children, ok: false,
+      integratedCount, failedTaskIds, blockedTaskIds,
+    });
 
-    if (parent.status === "CANCELLED" || parent.status === "WAITING_APPROVAL") {
+    if (parent.status === "CANCELLED" || parent.status === "STOPPING" || parent.status === "WAITING_APPROVAL") {
       return {
         parentTask: parent,
         children,
@@ -722,55 +833,45 @@ export class KovraDagScheduler {
     // Run the parent task's full integration verification gate if configured.
     let parentVerificationSummary: { command: string; ok: boolean; exitCode: number; durationMs: number } | undefined;
     if (parent.verifyCommand) {
-      this.setTaskStatus(parentTaskId, "VERIFYING");
-      const verification = await this.orchestrator.verify(parentTaskId, parent.verifyCommand);
-      parentVerificationSummary = {
-        command: verification.command,
-        ok: verification.ok,
-        exitCode: verification.exitCode,
-        durationMs: verification.durationMs,
-      };
-
-      if (!verification.ok) {
-        const failureSnippet = [verification.stdout.trim(), verification.stderr.trim()]
-          .filter(Boolean)
-          .join("\n")
-          .slice(0, 1800);
-
-        const repaired = await this.orchestrator.runTask(parentTaskId, {
-          role: "fix",
-          roleInstruction:
-            `All ${children.length} DAG subtasks have been merged into \`${parent.branchName}\`, ` +
-            `but the final integration verification command \`${verification.command}\` failed (exit ${verification.exitCode}).\n\n` +
-            `Output:\n${failureSnippet}\n\nFix the integration issue across the combined codebase so verification passes.`,
-        });
-
-        parent = this.orchestrator.ledger.getTask(parentTaskId)!;
-        if (repaired.status !== "READY_FOR_HUMAN") {
-          this.orchestrator.bus.emit({
-            type: "dag.failed",
-            taskId: parentTaskId,
-            timestamp: Date.now(),
-            data: {
-              parentTaskId,
-              reason: "Final integration verification failed after repair attempts",
-              integratedCount,
-              total: children.length,
-            },
+      try {
+        const command = parent.verifyCommand;
+        this.setTaskStatus(parentTaskId, "VERIFYING");
+        let verification = await this.verifyParent(parentTaskId, command);
+        if (stopped()) return unfinished();
+        if (!verification.ok) {
+          const failureSnippet = [verification.stdout.trim(), verification.stderr.trim()].filter(Boolean).join("\n").slice(0, 1800);
+          const repaired = await this.runParentTask(parentTaskId, {
+            role: "fix",
+            // The DAG owns its mandatory gate independently of the generic autoVerify option.
+            skipAutoVerify: true,
+            roleInstruction:
+              `All ${children.length} DAG subtasks have been merged into \`${parent.branchName}\`, ` +
+              `but the final integration verification command \`${verification.command}\` failed (exit ${verification.exitCode}).\n\n` +
+              `Output:\n${failureSnippet}\n\nFix the integration issue across the combined codebase so verification passes.`,
           });
-          return {
-            parentTask: parent,
-            children,
-            ok: false,
-            integratedCount,
-            failedTaskIds,
-            blockedTaskIds,
-          };
+          if (stopped()) return unfinished();
+          if (repaired.status !== "READY_FOR_HUMAN") throw new Error(`Integration repair ended with status=${repaired.status}`);
+          this.setTaskStatus(parentTaskId, "VERIFYING");
+          verification = await this.verifyParent(parentTaskId, command);
+          if (stopped()) return unfinished();
         }
+        parentVerificationSummary = { command: verification.command, ok: verification.ok,
+          exitCode: verification.exitCode, durationMs: verification.durationMs };
+        if (!verification.ok) throw new Error(`Final integration verification failed: ${command} (exit ${verification.exitCode})`);
+      } catch (error) {
+        if (stopped()) return unfinished();
+        this.setTaskStatus(parentTaskId, "FAILED");
+        this.orchestrator.bus.emit({ type: "dag.failed", taskId: parentTaskId, timestamp: Date.now(),
+          data: { parentTaskId, reason: error instanceof Error ? error.message : String(error),
+            integratedCount, total: children.length, verification: parentVerificationSummary } });
+        return unfinished();
       }
     }
 
+    if (stopped()) return unfinished();
+
     this.setTaskStatus(parentTaskId, "READY_FOR_HUMAN");
+    if (stopped()) return unfinished();
     parent = this.orchestrator.ledger.getTask(parentTaskId)!;
 
     this.orchestrator.bus.emit({
@@ -833,7 +934,9 @@ export class KovraDagScheduler {
     return lines.join("\n");
   }
 
-  private setTaskStatus(taskId: string, status: TaskLedger["status"]): void {
+  private setTaskStatus(taskId: string, status: TaskLedger["status"], resumeCancelled = false): void {
+    const currentStatus = this.orchestrator.ledger.getTask(taskId)?.status;
+    if (currentStatus === "STOPPING" || (currentStatus === "CANCELLED" && !resumeCancelled)) return;
     this.orchestrator.ledger.updateTaskState(taskId, {
       status,
       activeRunId: null,

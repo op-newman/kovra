@@ -479,7 +479,8 @@ test("DAG self-healing: guards lazy worktree on direct dispatch, deduplicates an
       allowNodeA = true;
       const { task: rescuedA } = await runtime.orchestrator.handoffTask(nodeA.id, {
         toDriver: "codex",
-        reason: "retry flaky node A",
+        reason: "MANUAL",
+        nextStepInstruction: "retry flaky node A",
       });
       assert.equal(rescuedA.status, "READY_FOR_HUMAN");
       assert.equal(rescuedA.decisions.length, 1, "Duplicate [KOVRA_DECISION] across message+completed must be deduped");

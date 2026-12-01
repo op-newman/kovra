@@ -13,6 +13,7 @@ import {
   resolveBinary,
   spawnCrossPlatform,
   terminateProcess,
+  waitForProcessExit,
 } from "./process-utils.ts";
 
 export interface ClaudeCodeDriverOptions {
@@ -38,7 +39,7 @@ export class ClaudeCodeDriver implements AgentDriver {
   private readonly defaultModel?: string;
   private readonly extraArgs: string[];
   private readonly fastFailoverOnRetryAttempt: number;
-  private readonly activeProcesses = new Map<string, () => void>();
+  private readonly activeProcesses = new Map<string, () => Promise<void>>();
 
   constructor(options: ClaudeCodeDriverOptions = {}) {
     this.explicitBinaryPath = options.binaryPath;
@@ -68,10 +69,11 @@ export class ClaudeCodeDriver implements AgentDriver {
   }
 
   async interrupt(runId: string): Promise<void> {
-    this.activeProcesses.get(runId)?.();
+    await this.activeProcesses.get(runId)?.();
   }
 
   async *startRun(input: WorkerRunInput): AsyncIterable<NormalizedAgentEvent> {
+    if (input.signal.aborted) return;
     const binaryPath = await resolveBinary("claude", this.explicitBinaryPath);
     if (!binaryPath) {
       yield { type: "error", fatal: true, message: 'Claude Code CLI ("claude") not found in PATH' };
@@ -84,6 +86,8 @@ export class ClaudeCodeDriver implements AgentDriver {
         : input.permissionMode === "full-auto"
           ? "bypassPermissions"
           : "acceptEdits";
+
+    if (input.signal.aborted) return;
 
     const args = [
       "-p",
@@ -111,10 +115,11 @@ export class ClaudeCodeDriver implements AgentDriver {
       env: input.env ? { ...process.env, ...input.env } : undefined,
     });
     const queue = new AsyncEventQueue<NormalizedAgentEvent>();
+    const closed = waitForProcessExit(child);
 
-    const kill = (): void => {
-      this.activeProcesses.delete(input.runId);
+    const kill = (): Promise<void> => {
       terminateProcess(child);
+      return waitForProcessExit(child);
     };
     this.activeProcesses.set(input.runId, kill);
     input.signal.addEventListener("abort", kill, { once: true });
@@ -250,7 +255,6 @@ export class ClaudeCodeDriver implements AgentDriver {
     });
 
     child.on("close", (code) => {
-      this.activeProcesses.delete(input.runId);
       if (input.signal.aborted) {
         queue.close();
         return;
@@ -271,13 +275,21 @@ export class ClaudeCodeDriver implements AgentDriver {
     });
 
     child.on("error", (err) => {
-      this.activeProcesses.delete(input.runId);
       queue.push({ type: "error", fatal: true, message: err.message });
       queue.close();
     });
 
-    for await (const event of queue) {
-      yield event;
+    try {
+      for await (const event of queue) {
+        yield event;
+      }
+    } finally {
+      input.signal.removeEventListener("abort", kill);
+      if (input.signal.aborted || (child.exitCode === null && child.signalCode === null)) terminateProcess(child);
+      await closed;
+      await waitForProcessExit(child);
+      this.activeProcesses.delete(input.runId);
+      rl.close();
     }
   }
 }

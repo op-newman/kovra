@@ -47,12 +47,19 @@ export class SuperAgentRouter {
     const actions: RouterAction[] = [];
     let lastVerification: VerificationResult | undefined;
     let consecutiveVerifyFails = 0;
+    const cancellationVersion = this.orchestrator.getCancellationVersion(taskId);
+    const cancelled = () => this.orchestrator.getCancellationVersion(taskId) !== cancellationVersion ||
+      ["STOPPING", "CANCELLED"].includes(this.orchestrator.ledger.getTask(taskId)?.status ?? "");
+    const cancelledResult = () => ({ task: this.orchestrator.ledger.getTask(taskId)!, actions,
+      summary: "任务已请求停止，未再启动后续步骤。" });
 
     for (let step = 1; step <= maxSteps; step += 1) {
       const task = this.orchestrator.ledger.getTask(taskId);
       if (!task) {
         throw new Error(`Task not found: ${taskId}`);
       }
+
+      if (cancelled()) return cancelledResult();
 
       // If there is an unresolved human escalation, stop cleanly and wait.
       const openEscalation = task.escalations.find((e) => e.status === "OPEN");
@@ -106,6 +113,7 @@ export class SuperAgentRouter {
         action = await decider(ctx);
       }
 
+      if (cancelled()) return cancelledResult();
       actions.push(action);
       this.orchestrator.ledger.appendEvent({
         taskId,
@@ -186,6 +194,7 @@ export class SuperAgentRouter {
             continue;
           }
         }
+        if (cancelled()) return cancelledResult();
         this.orchestrator.ledger.updateTaskState(taskId, {
           status: "READY_FOR_HUMAN",
           activeRunId: null,
@@ -205,6 +214,7 @@ export class SuperAgentRouter {
       }
     }
 
+    if (cancelled()) return cancelledResult();
     // Hard Gate: maxSteps hit -> escalate instead of looping endlessly.
     const esc = this.orchestrator.escalate(taskId, {
       question: `Router reached maxSteps (${maxSteps}) without finishing. Please inspect current progress and advise next step.`,

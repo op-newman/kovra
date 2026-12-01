@@ -1,8 +1,30 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import { existsSync } from "node:fs";
 import { promisify } from "node:util";
+import { waitForProcessGroupExit } from "../../core/src/process-cancellation.ts";
 
 const execFileAsync = promisify(execFile);
+const processGroups = new WeakSet<ChildProcess>();
+const exitPromises = new WeakMap<ChildProcess, Promise<void>>();
+const terminationPromises = new WeakMap<ChildProcess, Promise<void>>();
+
+function processClosed(child: ChildProcess): Promise<void> {
+  let promise = exitPromises.get(child);
+  if (!promise) {
+    promise = new Promise<void>((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null) resolve();
+      else child.once("close", () => resolve());
+    });
+    exitPromises.set(child, promise);
+  }
+  return promise;
+}
+
+/** Resolves only after the child closes and any requested tree termination completes. */
+export async function waitForProcessExit(child: ChildProcess): Promise<void> {
+  await processClosed(child);
+  await terminationPromises.get(child);
+}
 
 function quoteCmdToken(token: string): string {
   if (token.length === 0) return '""';
@@ -112,59 +134,73 @@ export function spawnCrossPlatform(
       stdio: ["pipe", "pipe", "pipe"],
     });
   }
-  return spawn(binaryPath, args, {
+  const child = spawn(binaryPath, args, {
     cwd: options.cwd,
     env: options.env ?? process.env,
     windowsHide: true,
+    // Each worker owns its process group; cancelling it must not leave shell children writing.
+    detached: process.platform !== "win32",
     stdio: ["pipe", "pipe", "pipe"],
   });
+  if (process.platform !== "win32") processGroups.add(child);
+  void processClosed(child);
+  return child;
 }
 
 export function terminateProcess(child: ChildProcess): void {
-  if (child.exitCode !== null) return;
-
-  if (process.platform === "win32" && child.pid) {
-    // Tree-kill on Windows so cmd.exe wrapper AND all grandchild executables (e.g. codex.exe) terminate cleanly.
-    const fallbackKill = (): void => {
-      if (child.exitCode === null) {
-        try {
-          child.kill("SIGKILL");
-        } catch {
-          // ignore
-        }
-      }
-    };
-    try {
-      const killer = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
-        windowsHide: true,
-        stdio: "ignore",
-      });
-      killer.on("error", fallbackKill);
-      killer.on("close", (code) => {
-        if (code !== 0) fallbackKill();
-      });
-      killer.unref();
-    } catch {
-      fallbackKill();
-    }
+  if (terminationPromises.has(child)) return;
+  const closed = processClosed(child);
+  if (process.platform === "win32" && child.pid && child.exitCode === null && child.signalCode === null) {
+    const termination = new Promise<void>((resolve) => {
+      const fallbackKill = (): void => {
+        try { child.kill("SIGKILL"); } catch { /* The close event remains authoritative. */ }
+        resolve();
+      };
+      try {
+        const killer = spawn("taskkill", ["/pid", String(child.pid), "/t", "/f"], {
+          windowsHide: true,
+          stdio: "ignore",
+        });
+        killer.once("error", fallbackKill);
+        killer.once("close", (code) => code === 0 ? resolve() : fallbackKill());
+      } catch { fallbackKill(); }
+    });
+    terminationPromises.set(child, Promise.all([closed, termination]).then(() => undefined));
     return;
   }
 
-  if (child.killed) return;
-  try {
-    child.kill("SIGTERM");
-  } catch {
-    // ignore
+  const groupId = processGroups.has(child) ? child.pid : undefined;
+  const signal = (name: NodeJS.Signals): void => {
+    try {
+      if (groupId) process.kill(-groupId, name);
+      else if (child.exitCode === null && child.signalCode === null) child.kill(name);
+    } catch { /* Already exited, or not signalable: still wait for close. */ }
+  };
+  const groupAlive = (): boolean => {
+    if (!groupId) return false;
+    try { process.kill(-groupId, 0); return true; } catch { return false; }
+  };
+  if (child.exitCode !== null || child.signalCode !== null) {
+    if (!groupAlive()) return;
   }
-  setTimeout(() => {
-    if (child.exitCode === null) {
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // ignore
-      }
+
+  let finishEscalation!: () => void;
+  const escalation = new Promise<void>((resolve) => { finishEscalation = resolve; });
+  // A shell may exit before a grandchild which ignores SIGTERM. Do not release the
+  // execution until the whole group has received SIGKILL or has already disappeared.
+  const timer = setTimeout(async () => {
+    signal("SIGKILL");
+    if (groupId) await waitForProcessGroupExit(groupId);
+    finishEscalation();
+  }, 1500);
+  void closed.then(() => {
+    if (!groupAlive()) {
+      clearTimeout(timer);
+      finishEscalation();
     }
-  }, 1500).unref();
+  });
+  terminationPromises.set(child, Promise.all([closed, escalation]).then(() => undefined));
+  signal("SIGTERM");
 }
 
 export class AsyncEventQueue<T> implements AsyncIterable<T> {

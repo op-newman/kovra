@@ -2,6 +2,7 @@ export type TaskStatus =
   | "PENDING"
   | "BLOCKED"
   | "RUNNING"
+  | "STOPPING"
   | "HANDING_OFF"
   | "WAITING_APPROVAL"
   | "VERIFYING"
@@ -239,6 +240,15 @@ export interface ConsultationRecord {
   createdAt: number;
 }
 
+export interface TaskFailure {
+  message: string;
+  code?: string;
+  phase?: string;
+  driverId?: string;
+  at: number;
+  executionId?: string;
+}
+
 export interface TaskLedger {
   id: string;
   repoPath: string;
@@ -251,6 +261,8 @@ export interface TaskLedger {
   acceptanceCriteria: string[];
   verifyCommand?: string;
   status: TaskStatus;
+  /** Latest recorded execution failure, exposed only while the task is FAILED. */
+  failure?: TaskFailure;
   activeRunId?: string;
   activeDriverId?: string;
   parentTaskId?: string;
@@ -304,7 +316,17 @@ export interface DriverProfile {
 
 export interface DriverHealth {
   driverId: string;
+  /** The driver probe succeeded; this does not verify a real model task. */
   available: boolean;
+  probeStatus?: "available" | "unavailable" | "error" | "timeout";
+  checkedAt?: number;
+  lastExecution?: {
+    runId: string;
+    taskId: string;
+    status: RunStatus;
+    startedAt: number;
+    endedAt?: number;
+  };
   protocol: DriverProfile["protocol"];
   version?: string;
   binaryPath?: string;
@@ -396,6 +418,7 @@ export interface WorkspaceAdapter {
     command: string,
     timeoutMs?: number,
     env?: Record<string, string>,
+    signal?: AbortSignal,
   ): Promise<VerificationResult>;
   hasWorkspaceChanges?(worktreePath: string, baseBranch?: string): Promise<boolean>;
   applyWorktreeToLocal?(options: {
@@ -443,7 +466,7 @@ export interface WorkspaceAdapter {
     remainingConflicts?: string[];
     error?: string;
   }>;
-  abortMergeInWorktree(worktreePath: string): Promise<void>;
+  abortMergeInWorktree(worktreePath: string, options?: { recoveryTaskId?: string }): Promise<void>;
   captureCheckpoint(options: {
     worktreePath: string;
     taskId: string;
@@ -477,6 +500,8 @@ export interface StoredEvent {
 export interface KovraSystemEvent {
   type:
     | "task.created"
+    | "task.failed"
+    | "routing.selected"
     | "task.status_changed"
     | "task.cancelled"
     | "task.recovered"

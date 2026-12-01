@@ -269,6 +269,7 @@ test("Handoff Compiler 2.0 preserves verification failure tail and synthesizes L
   const compiler = new HandoffCompiler(
     createLlmHandoffSummarizer(
       () => async () => ({
+        finishReason: "stop",
         message: {
           role: "assistant",
           content: JSON.stringify({
@@ -384,6 +385,7 @@ test("Super Brain Rolling Context Compaction folds older turns into durable SQLi
         const userPayload = String(messages[1]?.content ?? "");
         const hasRule = userPayload.includes("CRITICAL_RULE: Never touch billing.ts");
         return {
+          finishReason: "stop",
           message: {
             role: "assistant" as const,
             content: hasRule
@@ -395,6 +397,7 @@ test("Super Brain Rolling Context Compaction folds older turns into durable SQLi
       seenSystemPrompts.push(sys);
       seenMessageCounts.push(messages.length);
       return {
+        finishReason: "stop",
         message: { role: "assistant" as const, content: `Ack turn ${seenSystemPrompts.length}` },
       };
     };

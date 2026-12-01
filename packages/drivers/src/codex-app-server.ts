@@ -6,7 +6,7 @@ import {
   type PermissionMode,
   type WorkerRunInput,
 } from "../../core/src/index.ts";
-import { AsyncEventQueue, spawnCrossPlatform, terminateProcess } from "./process-utils.ts";
+import { AsyncEventQueue, spawnCrossPlatform, terminateProcess, waitForProcessExit } from "./process-utils.ts";
 
 interface PendingRpc {
   resolve: (result: unknown) => void;
@@ -24,6 +24,10 @@ interface ActiveTurnState {
   lastAssistantMessage: string;
   sawQuotaError: boolean;
   closed: boolean;
+  interruptRequested: boolean;
+  interruptPromise?: Promise<void>;
+  settled: Promise<void>;
+  resolveSettled: () => void;
 }
 
 interface PendingApproval {
@@ -92,7 +96,9 @@ export class CodexAppServerClient {
   }
 
   private async connectInternal(): Promise<void> {
+    const previous = this.proc;
     this.cleanupProcess("Reconnecting");
+    if (previous) await waitForProcessExit(previous);
 
     const proc = this.spawnFn
       ? this.spawnFn()
@@ -119,8 +125,11 @@ export class CodexAppServerClient {
       this.handleIncomingMessage(msg);
     });
 
-    proc.on("close", (code) => {
+    proc.on("close", async (code) => {
+      terminateProcess(proc);
+      await waitForProcessExit(proc);
       const reason = `codex app-server exited (code=${code ?? -1})${this.stderrTail ? `: ${this.stderrTail.slice(-300)}` : ""}`;
+      if (this.proc !== proc) return;
       this.failAllPending(reason);
       this.initialized = false;
       this.proc = undefined;
@@ -128,9 +137,11 @@ export class CodexAppServerClient {
     });
 
     proc.on("error", (err) => {
-      this.failAllPending(`codex app-server error: ${err.message}`);
+      // A failed spawn has no live process. For other errors retain the turn
+      // ownership until close confirms the transport has actually exited.
       this.initialized = false;
-      this.proc = undefined;
+      if (!proc.pid) this.failAllPending(`codex app-server error: ${err.message}`);
+      else terminateProcess(proc);
     });
 
     // JSON-RPC handshake per Codex app-server v2 schema (InitializeParams)
@@ -150,7 +161,9 @@ export class CodexAppServerClient {
     input: WorkerRunInput,
     options: { defaultModel?: string; defaultEffort?: string; reuseWarmThread?: boolean } = {},
   ): AsyncIterable<NormalizedAgentEvent> {
+    if (input.signal.aborted) return;
     await this.ensureConnected();
+    if (input.signal.aborted) return;
 
     const sandbox =
       input.permissionMode === "read-only"
@@ -186,7 +199,10 @@ export class CodexAppServerClient {
       }
     }
 
+    if (input.signal.aborted) return;
     const queue = new AsyncEventQueue<NormalizedAgentEvent>();
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((resolve) => { resolveSettled = resolve; });
     const turnState: ActiveTurnState = {
       runId: input.runId,
       taskId: input.taskId,
@@ -196,6 +212,9 @@ export class CodexAppServerClient {
       lastAssistantMessage: "",
       sawQuotaError: false,
       closed: false,
+      interruptRequested: false,
+      settled,
+      resolveSettled,
     };
 
     this.turnsByThread.set(threadId, turnState);
@@ -207,9 +226,12 @@ export class CodexAppServerClient {
       model: model ?? undefined,
     });
 
-    const onAbort = (): void => {
-      void this.interruptRun(input.runId);
+    const requestInterrupt = (): void => {
+      void this.interruptRun(input.runId).catch((err) => {
+        queue.push({ type: "error", fatal: false, message: `Cancellation not confirmed: ${err instanceof Error ? err.message : String(err)}` });
+      });
     };
+    const onAbort = (): void => requestInterrupt();
     input.signal.addEventListener("abort", onAbort, { once: true });
 
     try {
@@ -226,15 +248,16 @@ export class CodexAppServerClient {
         turnState.turnId = turnRes.turn.id;
       }
 
-      if (input.signal.aborted) {
-        void this.interruptRun(input.runId);
-      }
+      if (input.signal.aborted || turnState.interruptRequested) requestInterrupt();
 
       for await (const evt of queue) {
         yield evt;
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
+      // Close an explicitly rejected start before yielding its error: consumers
+      // may return from the iterator immediately on a fatal event.
+      if (err instanceof Error && err.name === "CodexRpcError" && !turnState.turnId) this.closeTurn(turnState);
       if (!input.signal.aborted) {
         if (isQuotaErrorMessage(msg)) {
           yield { type: "quota_error", rawMessage: msg };
@@ -242,7 +265,14 @@ export class CodexAppServerClient {
           yield { type: "error", fatal: true, message: msg };
         }
       }
+      // An explicit RPC rejection means turn/start did not launch a turn. A
+      // timeout is ambiguous: retain ownership until the eventual turn/completed
+      // notification or actual server close instead of falling back to another writer.
     } finally {
+      if (!turnState.closed) {
+        requestInterrupt();
+        await turnState.settled;
+      }
       input.signal.removeEventListener("abort", onAbort);
       this.turnsByThread.delete(threadId);
       this.turnsByRunId.delete(input.runId);
@@ -267,33 +297,27 @@ export class CodexAppServerClient {
 
   async interruptRun(runId: string): Promise<void> {
     const state = this.turnsByRunId.get(runId);
-    if (!state) return;
-    if (state.turnId && this.isAlive()) {
-      try {
-        await this.request("turn/interrupt", {
-          threadId: state.threadId,
-          turnId: state.turnId,
-        });
-      } catch {
-        // best-effort turn interrupt
-      }
+    if (!state || state.closed) return;
+    state.interruptRequested = true;
+    // Cancellation can arrive while turn/start is in flight. The started
+    // notification/response will retry once the turn ID becomes available.
+    if (!state.turnId) return;
+    if (!state.interruptPromise) {
+      state.interruptPromise = this.request("turn/interrupt", {
+        threadId: state.threadId,
+        turnId: state.turnId,
+      }).then(() => undefined);
     }
-    this.closeTurn(state);
+    // An interrupt RPC acknowledgement is not a turn-completed notification.
+    // Do not close its stream or discard the active turn here.
+    await state.interruptPromise;
+    await state.settled;
   }
 
   async dispose(): Promise<void> {
     const proc = this.proc;
     this.cleanupProcess("Disposed");
-    if (proc && proc.exitCode === null) {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 1500);
-        timer.unref?.();
-        proc.once("close", () => {
-          clearTimeout(timer);
-          resolve();
-        });
-      });
-    }
+    if (proc) await waitForProcessExit(proc);
   }
 
   private handleIncomingMessage(msg: Record<string, unknown>): void {
@@ -309,7 +333,9 @@ export class CodexAppServerClient {
       clearTimeout(pending.timer);
       if (msg.error && typeof msg.error === "object") {
         const errObj = msg.error as { message?: string; code?: number };
-        pending.reject(new Error(errObj.message ?? `RPC error ${errObj.code ?? "unknown"}`));
+        const error = new Error(errObj.message ?? `RPC error ${errObj.code ?? "unknown"}`);
+        error.name = "CodexRpcError";
+        pending.reject(error);
       } else {
         pending.resolve(msg.result);
       }
@@ -379,6 +405,11 @@ export class CodexAppServerClient {
       const turn = (params.turn ?? {}) as Record<string, unknown>;
       if (typeof turn.id === "string") {
         state.turnId = turn.id;
+        if (state.interruptRequested) {
+          void this.interruptRun(state.runId).catch((err) => {
+            state.queue.push({ type: "error", fatal: false, message: `Cancellation not confirmed: ${err instanceof Error ? err.message : String(err)}` });
+          });
+        }
       }
       return;
     }
@@ -511,6 +542,7 @@ export class CodexAppServerClient {
     if (state.closed) return;
     state.closed = true;
     state.queue.close();
+    state.resolveSettled();
   }
 
   private failAllPending(reason: string): void {
@@ -533,12 +565,9 @@ export class CodexAppServerClient {
   }
 
   private cleanupProcess(reason: string): void {
-    this.failAllPending(reason);
     this.initialized = false;
     this.threadByTaskId.clear();
-    if (this.proc) {
-      terminateProcess(this.proc);
-      this.proc = undefined;
-    }
+    if (this.proc) terminateProcess(this.proc);
+    else this.failAllPending(reason);
   }
 }

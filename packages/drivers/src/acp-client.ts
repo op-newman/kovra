@@ -13,6 +13,7 @@ import {
   resolveBinary,
   spawnCrossPlatform,
   terminateProcess,
+  waitForProcessExit,
 } from "./process-utils.ts";
 
 export interface AcpDriverOptions {
@@ -30,6 +31,7 @@ interface PendingRpc {
 
 interface ActiveAcpSession {
   kill: () => void;
+  exited: Promise<void>;
   respondPermission: (requestId: string, allow: boolean) => void;
 }
 
@@ -74,10 +76,14 @@ export class AcpAgentDriver implements AgentDriver {
   }
 
   async interrupt(runId: string): Promise<void> {
-    this.activeSessions.get(runId)?.kill();
+    const session = this.activeSessions.get(runId);
+    if (!session) return;
+    session.kill();
+    await session.exited;
   }
 
   async *startRun(input: WorkerRunInput): AsyncIterable<NormalizedAgentEvent> {
+    if (input.signal.aborted) return;
     const binaryPath = await resolveBinary(this.command, this.explicitBinaryPath);
     if (!binaryPath) {
       yield {
@@ -88,7 +94,9 @@ export class AcpAgentDriver implements AgentDriver {
       return;
     }
 
+    if (input.signal.aborted) return;
     const child = spawnCrossPlatform(binaryPath, this.args, { cwd: input.worktreePath });
+    const closed = waitForProcessExit(child);
     const queue = new AsyncEventQueue<NormalizedAgentEvent>();
     const pendingRpc = new Map<number, PendingRpc>();
     const pendingPermissionIds = new Map<string, string | number>();
@@ -101,6 +109,7 @@ export class AcpAgentDriver implements AgentDriver {
     };
 
     const callRpc = (method: string, params: Record<string, unknown>): Promise<unknown> => {
+      if (input.signal.aborted) return Promise.reject(new Error("ACP run cancelled"));
       const id = nextRpcId++;
       return new Promise((resolve, reject) => {
         pendingRpc.set(id, { resolve, reject });
@@ -109,12 +118,12 @@ export class AcpAgentDriver implements AgentDriver {
     };
 
     const cleanup = (): void => {
-      this.activeSessions.delete(input.runId);
       terminateProcess(child);
     };
 
     this.activeSessions.set(input.runId, {
       kill: cleanup,
+      exited: closed,
       respondPermission: (requestId, allow) => {
         const rpcId = pendingPermissionIds.get(requestId);
         if (rpcId === undefined) return;
@@ -223,6 +232,13 @@ export class AcpAgentDriver implements AgentDriver {
       }
     });
 
+    child.on("error", (err) => {
+      for (const pending of pendingRpc.values()) pending.reject(err);
+      pendingRpc.clear();
+      if (!input.signal.aborted) queue.push({ type: "error", fatal: true, message: err.message });
+      queue.close();
+    });
+
     child.on("close", (code) => {
       for (const p of pendingRpc.values()) {
         p.reject(new Error(`ACP process exited with code ${code ?? -1}`));
@@ -267,12 +283,23 @@ export class AcpAgentDriver implements AgentDriver {
         }
       } finally {
         cleanup();
+        await closed;
+        await waitForProcessExit(child);
         queue.close();
       }
     })();
 
-    for await (const event of queue) {
-      yield event;
+    try {
+      for await (const event of queue) {
+        yield event;
+      }
+    } finally {
+      input.signal.removeEventListener("abort", cleanup);
+      cleanup();
+      await closed;
+      await waitForProcessExit(child);
+      this.activeSessions.delete(input.runId);
+      rl.close();
     }
   }
 }

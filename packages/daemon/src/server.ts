@@ -6,7 +6,9 @@ import { fileURLToPath } from "node:url";
 import {
   computeKovraMetrics,
   DagValidationError,
+  DriverSelectionError,
   HookBlockedError,
+  TaskBusyError,
   loadWorkspaceHooks,
   OpenAiCompatibleClient,
   type AgentRole,
@@ -507,7 +509,9 @@ export class KovraDaemonServer {
         const body = await readJsonBody(req);
         const reason = typeof body.reason === "string" ? body.reason : "Emergency stop from Web UI";
         const cancelledIds = await this.runtime.orchestrator.cancelAll(reason);
-        this.runtime.brain.clearAllActiveWorkers();
+        for (const taskId of cancelledIds) {
+          if (this.runtime.ledger.getTask(taskId)?.status === "CANCELLED") this.runtime.brain.markWorkerStopped(taskId);
+        }
         sendJson(res, 200, { ok: true, cancelledIds });
         return;
       }
@@ -518,7 +522,7 @@ export class KovraDaemonServer {
         const body = await readJsonBody(req);
         const reason = typeof body.reason === "string" ? body.reason : "Cancelled by user";
         const task = await this.runtime.orchestrator.cancelTask(taskId, reason);
-        this.runtime.brain.markWorkerStopped(taskId);
+        if (task.status === "CANCELLED") this.runtime.brain.markWorkerStopped(taskId);
         sendJson(res, 200, { ok: true, task });
         return;
       }
@@ -532,6 +536,8 @@ export class KovraDaemonServer {
           return;
         }
         if (
+          this.runtime.orchestrator.getActiveTaskIds().includes(taskId) ||
+          task.status === "STOPPING" ||
           task.status === "RUNNING" ||
           task.status === "VERIFYING" ||
           task.status === "HANDING_OFF" ||
@@ -541,10 +547,12 @@ export class KovraDaemonServer {
           return;
         }
         if (task.worktreePath) {
-          await this.runtime.workspace.removeWorktree(task.repoPath, task.worktreePath, task.branchName);
-          this.runtime.ledger.updateTaskState(taskId, {
-            worktreePath: "",
-            workspacePort: null,
+          await this.runtime.orchestrator.mutateTaskWorkspace(taskId, async () => {
+            await this.runtime.workspace.removeWorktree(task.repoPath, task.worktreePath, task.branchName);
+            this.runtime.ledger.updateTaskState(taskId, {
+              worktreePath: "",
+              workspacePort: null,
+            });
           });
         }
         sendJson(res, 200, { ok: true, taskId, removedWorktree: task.worktreePath, removedBranch: task.branchName });
@@ -707,6 +715,7 @@ export class KovraDaemonServer {
       if (method === "POST" && runMatch) {
         const taskId = decodeURIComponent(runMatch[1]);
         const body = await readJsonBody(req);
+        this.runtime.orchestrator.assertTaskAvailable(taskId);
         if (body.async === true) {
           void this.runtime.orchestrator
             .runTask(taskId, {
@@ -727,6 +736,7 @@ export class KovraDaemonServer {
       if (method === "POST" && dispatchMatch) {
         const taskId = decodeURIComponent(dispatchMatch[1]);
         const body = await readJsonBody(req);
+        this.runtime.orchestrator.assertTaskAvailable(taskId);
         const instruction = typeof body.instruction === "string" ? body.instruction.trim() : "";
         if (!instruction) {
           sendJson(res, 400, { error: "Field 'instruction' is required" });
@@ -751,6 +761,7 @@ export class KovraDaemonServer {
       if (method === "POST" && handoffMatch) {
         const taskId = decodeURIComponent(handoffMatch[1]);
         const body = await readJsonBody(req);
+        this.runtime.orchestrator.assertHandoffAvailable(taskId);
         if (body.async === true) {
           void this.runtime.orchestrator
             .handoffTask(taskId, {
@@ -890,8 +901,17 @@ export class KovraDaemonServer {
 
       sendJson(res, 404, { error: `Route not found: ${method} ${path}` });
     } catch (err) {
+      if (err instanceof DriverSelectionError) {
+        sendJson(res, err.statusCode, { error: err.message, code: err.code,
+          taskId: err.taskId, driverId: err.driverId });
+        return;
+      }
       if (err instanceof HttpBadRequestError || err instanceof DagValidationError) {
         sendJson(res, 400, { error: err.message });
+        return;
+      }
+      if (err instanceof TaskBusyError || (err instanceof Error && err.name === "ExecutionCancelledError")) {
+        sendJson(res, 409, { error: err.message });
         return;
       }
       if (err instanceof HookBlockedError) {

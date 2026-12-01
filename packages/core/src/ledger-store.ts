@@ -14,6 +14,7 @@ import type {
   StoredEvent,
   TaskBudget,
   TaskDecision,
+  TaskFailure,
   TaskLedger,
   TaskStatus,
   TriggerRecord,
@@ -561,6 +562,14 @@ export class LedgerStore {
       );
   }
 
+  getLatestDriverRun(driverId: string): RunRecord | undefined {
+    const row = this.db.prepare(`
+      SELECT * FROM runs WHERE driver_id = ?
+      ORDER BY started_at DESC, rowid DESC LIMIT 1
+    `).get(driverId) as RunRow | undefined;
+    return row ? this.hydrateRun(row) : undefined;
+  }
+
   updateRun(run: RunRecord): void {
     this.db
       .prepare(`
@@ -1049,12 +1058,8 @@ export class LedgerStore {
     this.db.prepare("DELETE FROM triggers WHERE id = ?").run(id);
   }
 
-  private hydrateTask(row: TaskRow): TaskLedger {
-    const runs = (
-      this.db
-        .prepare("SELECT * FROM runs WHERE task_id = ? ORDER BY started_at ASC")
-        .all(row.id) as unknown as RunRow[]
-    ).map((r) => ({
+  private hydrateRun(r: RunRow): RunRecord {
+    return {
       id: r.id,
       taskId: r.task_id,
       driverId: r.driver_id,
@@ -1070,7 +1075,27 @@ export class LedgerStore {
       checkpointRef: r.checkpoint_ref ?? undefined,
       checkpointTreeSha: r.checkpoint_tree_sha ?? undefined,
       verifiedOk: r.verified_ok === null || r.verified_ok === undefined ? undefined : r.verified_ok === 1,
-    }));
+    };
+  }
+
+  private hydrateTask(row: TaskRow): TaskLedger {
+    const runs = (
+      this.db.prepare("SELECT * FROM runs WHERE task_id = ? ORDER BY started_at ASC")
+        .all(row.id) as unknown as RunRow[]
+    ).map((run) => this.hydrateRun(run));
+    let failure: TaskFailure | undefined;
+    if (row.status === "FAILED") {
+      const event = this.db.prepare(`
+        SELECT * FROM events WHERE task_id = ? AND event_type = 'task.failed'
+        ORDER BY seq DESC LIMIT 1
+      `).get(row.id) as EventRow | undefined;
+      if (event) {
+        const payload = JSON.parse(event.payload_json) as Partial<TaskFailure> | null;
+        if (payload && typeof payload.message === "string") {
+          failure = { ...payload, message: payload.message, at: payload.at ?? event.created_at };
+        }
+      }
+    }
 
     const decisions = (
       this.db
@@ -1146,6 +1171,7 @@ export class LedgerStore {
       acceptanceCriteria: JSON.parse(row.acceptance_criteria_json) as string[],
       verifyCommand: row.verify_command ?? undefined,
       status: row.status as TaskStatus,
+      failure,
       activeRunId: row.active_run_id ?? undefined,
       activeDriverId: row.active_driver_id ?? undefined,
       parentTaskId: row.parent_task_id ?? undefined,

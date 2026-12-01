@@ -15,6 +15,7 @@ import {
   resolveBinary,
   spawnCrossPlatform,
   terminateProcess,
+  waitForProcessExit,
 } from "./process-utils.ts";
 
 export interface CodexDriverOptions {
@@ -65,7 +66,7 @@ export class CodexDriver implements AgentDriver {
   private readonly effortByRole: Partial<Record<AgentRole, string>>;
   private appServerClient?: CodexAppServerClient;
   private appServerDisabled = false;
-  private readonly activeProcesses = new Map<string, () => void>();
+  private readonly activeProcesses = new Map<string, () => Promise<void>>();
   private readonly appServerRunIds = new Set<string>();
 
   constructor(options: CodexDriverOptions = {}) {
@@ -117,7 +118,7 @@ export class CodexDriver implements AgentDriver {
       await this.appServerClient.interruptRun(runId);
       return;
     }
-    this.activeProcesses.get(runId)?.();
+    await this.activeProcesses.get(runId)?.();
   }
 
   async dispose(): Promise<void> {
@@ -126,6 +127,7 @@ export class CodexDriver implements AgentDriver {
   }
 
   async *startRun(input: WorkerRunInput): AsyncIterable<NormalizedAgentEvent> {
+    if (input.signal.aborted) return;
     // 1. Prefer persistent bidirectional `codex app-server` when enabled (T3 Code pattern).
     const wantAppServer =
       this.transport === "app-server" || (this.transport === "auto" && !this.appServerDisabled);
@@ -148,6 +150,7 @@ export class CodexDriver implements AgentDriver {
 
       try {
         await client.ensureConnected();
+        if (input.signal.aborted) return;
         this.appServerRunIds.add(input.runId);
         try {
           for await (const evt of client.runTurn(input, {
@@ -162,6 +165,7 @@ export class CodexDriver implements AgentDriver {
           this.appServerRunIds.delete(input.runId);
         }
       } catch (err) {
+        if (input.signal.aborted) return;
         if (this.transport === "app-server") {
           yield {
             type: "error",
@@ -183,6 +187,8 @@ export class CodexDriver implements AgentDriver {
       yield { type: "error", fatal: true, message: 'Codex CLI ("codex") not found in PATH' };
       return;
     }
+
+    if (input.signal.aborted) return;
 
     const args = ["exec", "--json", "--skip-git-repo-check", "-C", input.worktreePath];
 
@@ -206,10 +212,11 @@ export class CodexDriver implements AgentDriver {
       env: input.env ? { ...process.env, ...input.env } : undefined,
     });
     const queue = new AsyncEventQueue<NormalizedAgentEvent>();
+    const closed = waitForProcessExit(child);
 
-    const kill = (): void => {
-      this.activeProcesses.delete(input.runId);
+    const kill = (): Promise<void> => {
       terminateProcess(child);
+      return waitForProcessExit(child);
     };
     this.activeProcesses.set(input.runId, kill);
     input.signal.addEventListener("abort", kill, { once: true });
@@ -318,7 +325,6 @@ export class CodexDriver implements AgentDriver {
     });
 
     child.on("close", (code) => {
-      this.activeProcesses.delete(input.runId);
       if (input.signal.aborted) {
         queue.close();
         return;
@@ -340,13 +346,21 @@ export class CodexDriver implements AgentDriver {
     });
 
     child.on("error", (err) => {
-      this.activeProcesses.delete(input.runId);
       queue.push({ type: "error", fatal: true, message: err.message });
       queue.close();
     });
 
-    for await (const event of queue) {
-      yield event;
+    try {
+      for await (const event of queue) {
+        yield event;
+      }
+    } finally {
+      input.signal.removeEventListener("abort", kill);
+      if (input.signal.aborted || (child.exitCode === null && child.signalCode === null)) terminateProcess(child);
+      await closed;
+      await waitForProcessExit(child);
+      this.activeProcesses.delete(input.runId);
+      rl.close();
     }
   }
 }
