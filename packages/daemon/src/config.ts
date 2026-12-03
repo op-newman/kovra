@@ -121,14 +121,12 @@ export function saveKovraConfig(config: KovraConfig): string {
   return configPath;
 }
 
-const DEFAULT_PLAYBOOK = `# Kovra Team Playbook (Soft Guidelines for Super Brain)
+const DEFAULT_PLAYBOOK = `# Kovra Team Playbook
 
-These are soft preferences, not rigid workflow templates. Adapt them to the task:
+Optional project-level preferences for Super-Agent (edit freely):
 
-- For small, localized fixes: dispatch directly to one available agent, verify, and finish.
-- For complex architectural changes, auth/security edits, or tricky concurrency: use \`consult_peer\` to ask a second heterogeneous agent (e.g., Codex <-> Claude Code) to inspect the diff before finishing.
-- Always run \`verify_task\` when a verification command is configured before reporting completion.
-- Only \`escalate_to_human\` when requirements are genuinely ambiguous, irreversible/high-risk actions are needed, or agents disagree after trying alternatives.
+- Keep small localized changes lightweight; request a peer consultation (\`consult_peer\`) for auth, security, or tricky concurrency edits.
+- Run \`verify_task\` whenever a verification command is configured before reporting completion.
 `;
 
 export function initKovraWorkspace(repoPath: string, customDataDir?: string): {

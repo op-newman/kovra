@@ -244,21 +244,20 @@ export function extractVerificationExcerpt(v: VerificationResult, maxChars = 220
   return `${combined.slice(0, headChars)}\n... (omitted ${combined.length - headChars - tailChars} chars) ...\n${combined.slice(-tailChars)}`;
 }
 
-function buildLanguageRule(text: string): string {
+function buildLanguageNote(text: string): string {
   return /[\u4e00-\u9fff]/.test(text)
-    ? "- **Output Language**: The task goal is in Chinese — write ALL progress commentary, explanations, and your final summary in clear, natural **Simplified Chinese** (keep code identifiers, file paths, and commands as-is)."
-    : "- **Output Language**: Match the exact language used in the task goal for all commentary and your final summary.";
+    ? "Respond concisely in Simplified Chinese."
+    : "Respond concisely in the same language as the task.";
 }
 
 export function renderInitialPrompt(task: TaskLedger, role: AgentRole, repoMemory: MemoryEntry[]): string {
   const sections: string[] = [
-    `# Kovra Task Assignment (${task.id})`,
-    `Role: **${role}**`,
-    `Workspace: \`${task.worktreePath}\` (branch: \`${task.branchName}\`)`,
-    "",
-    "## Goal",
-    task.goal,
+    `<task>\n${task.goal}\n</task>`,
   ];
+
+  if (role && role !== "implement") {
+    sections.push("", `Role: ${role}`);
+  }
 
   if (task.acceptanceCriteria.length > 0) {
     sections.push("", "## Acceptance Criteria");
@@ -268,48 +267,35 @@ export function renderInitialPrompt(task: TaskLedger, role: AgentRole, repoMemor
   }
 
   if (task.verifyCommand) {
-    sections.push("", "## Verification Command", `Run and verify before finishing: \`${task.verifyCommand}\``);
+    sections.push("", "## Verify", `\`${task.verifyCommand}\``);
   }
 
   if (repoMemory.length > 0) {
-    sections.push("", "## Repository Knowledge & Conventions");
+    sections.push("", "## Repo Notes");
     for (const mem of repoMemory) {
       sections.push(`- **${mem.key}**: ${mem.content}`);
     }
   }
 
-  sections.push(
-    "",
-    "## Runtime Environment",
-    process.platform === "win32"
-      ? "- OS: Windows PowerShell 5.1 — separate chained commands with `;` (NOT `&&`); do not assume `rg` or global `tsc` exist; if `git` warns about dubious ownership inside a worktree, pass `-c safe.directory=*`."
-      : `- OS: ${process.platform} — keep commands minimal and portable.`,
-    "",
-    "## Kovra Collaboration Protocol",
-    buildLanguageRule(task.goal),
-    "- Stay scoped to the goal and keep edits clean inside the assigned workspace.",
-    "- When you make an important architectural decision, emit a line: `[KOVRA_DECISION: <concise decision>]`.",
-    "- If an approach fails and should not be retried by future agents, emit: `[KOVRA_DEAD_END: <approach> | <why it failed>]`.",
-    "- End with a concise, human-readable summary of what changed and how it was verified.",
-  );
+  sections.push("", buildLanguageNote(task.goal));
 
   return sections.join("\n");
 }
 
 export function renderHandoffPrompt(pack: HandoffPack, role: AgentRole, roleInstruction?: string): string {
+  const hasBrief = Boolean(pack.semanticSummary?.trim());
   const sections: string[] = [
-    `# Kovra Cross-Agent Handoff Pack (${pack.id})`,
-    `- **Task ID**: \`${pack.taskId}\``,
-    `- **Your Role**: **${role}**`,
-    `- **Handed Off From**: \`${pack.fromDriver}\` (reason: \`${pack.reason}\`)`,
-    `- **Workspace**: Branch \`${pack.workspaceSnapshot.branchName}\` at commit \`${pack.workspaceSnapshot.gitCommit}\``,
-    "",
-    "## Original Goal (Canonical)",
+    `<handoff id="${pack.id}" task="${pack.taskId}" from="${pack.fromDriver}" reason="${pack.reason}" branch="${pack.workspaceSnapshot.branchName}" commit="${pack.workspaceSnapshot.gitCommit}">`,
     pack.goal,
+    "</handoff>",
   ];
 
-  if (pack.semanticSummary) {
-    sections.push("", "## Executive Handoff Brief (Synthesized)", pack.semanticSummary);
+  if (role && role !== "implement") {
+    sections.push("", `Role: ${role}`);
+  }
+
+  if (hasBrief) {
+    sections.push("", "## Executive Handoff Brief (Synthesized)", pack.semanticSummary!.trim());
   }
 
   if (pack.acceptanceCriteria.length > 0) {
@@ -325,7 +311,7 @@ export function renderHandoffPrompt(pack: HandoffPack, role: AgentRole, roleInst
 
   sections.push("", "## Immediate Next Action", pack.nextStepInstruction);
 
-  if (pack.completedItems.length > 0) {
+  if (!hasBrief && pack.completedItems.length > 0) {
     sections.push("", "## Already Completed (Do Not Redo)");
     for (const item of pack.completedItems) {
       sections.push(`- ${item}`);
@@ -333,40 +319,42 @@ export function renderHandoffPrompt(pack: HandoffPack, role: AgentRole, roleInst
   }
 
   if (pack.keyDecisions.length > 0) {
-    sections.push("", "## Key Decisions Made");
+    sections.push("", "## Key Decisions");
     for (const d of pack.keyDecisions) {
       sections.push(`- ${d}`);
     }
   }
 
   if (pack.deadEnds.length > 0) {
-    sections.push("", "## Dead-Ends / Do Not Repeat");
+    sections.push("", "## Dead-Ends (Do Not Repeat)");
     for (const de of pack.deadEnds) {
-      sections.push(`- **${de.approach}** (tried by ${de.driver}): ${de.reason}`);
+      sections.push(`- **${de.approach}** (${de.driver}): ${de.reason}`);
     }
   }
 
-  sections.push("", "## Live Workspace Snapshot");
-  if (pack.workspaceSnapshot.changedFiles.length > 0) {
-    sections.push(`Modified files: ${pack.workspaceSnapshot.changedFiles.map((f) => `\`${f}\``).join(", ")}`);
-  } else {
-    sections.push("Modified files: (none tracked yet)");
+  // Deterministic file list (Pi-style: code reports exact files on disk instead of relying on prose).
+  const allFiles = [
+    ...pack.workspaceSnapshot.changedFiles,
+    ...pack.workspaceSnapshot.untrackedFiles.map((f) => `${f} (untracked)`),
+  ];
+  if (allFiles.length > 0) {
+    sections.push("", `<modified-files>\n${allFiles.join("\n")}\n</modified-files>`);
   }
-  if (pack.workspaceSnapshot.untrackedFiles.length > 0) {
-    sections.push(`Untracked files: ${pack.workspaceSnapshot.untrackedFiles.map((f) => `\`${f}\``).join(", ")}`);
-  }
-  if (pack.workspaceSnapshot.diffStat.trim()) {
-    sections.push("", "```text", pack.workspaceSnapshot.diffStat.trim(), "```");
-  }
-  if (pack.workspaceSnapshot.diffExcerpt.trim()) {
-    sections.push("", "### Current Diff Excerpt", "```diff", pack.workspaceSnapshot.diffExcerpt.trim(), "```");
+
+  if (!hasBrief) {
+    if (pack.workspaceSnapshot.diffStat.trim()) {
+      sections.push("", "```text", pack.workspaceSnapshot.diffStat.trim(), "```");
+    }
+    if (pack.workspaceSnapshot.diffExcerpt.trim()) {
+      sections.push("", "### Current Diff Excerpt", "```diff", pack.workspaceSnapshot.diffExcerpt.trim(), "```");
+    }
   }
 
   if (pack.workspaceSnapshot.lastVerification) {
     const v = pack.workspaceSnapshot.lastVerification;
     sections.push(
       "",
-      `### Last Verification (${v.ok ? "PASS" : "FAIL"} — exit ${v.exitCode})`,
+      `## Last Verification (${v.ok ? "PASS" : "FAIL"} — exit ${v.exitCode})`,
       `Command: \`${v.command}\``,
     );
     const excerpt = extractVerificationExcerpt(v, 2200);
@@ -375,15 +363,15 @@ export function renderHandoffPrompt(pack: HandoffPack, role: AgentRole, roleInst
     }
   }
 
-  if (pack.recentActivity.length > 0) {
-    sections.push("", "## Recent Activity Log");
+  if (!hasBrief && pack.recentActivity.length > 0) {
+    sections.push("", "## Recent Activity");
     for (const line of pack.recentActivity) {
       sections.push(`- ${line}`);
     }
   }
 
   if (pack.repoMemory.length > 0) {
-    sections.push("", "## Repository Knowledge");
+    sections.push("", "## Repo Notes");
     for (const mem of pack.repoMemory) {
       sections.push(`- ${mem}`);
     }
@@ -391,10 +379,7 @@ export function renderHandoffPrompt(pack: HandoffPack, role: AgentRole, roleInst
 
   sections.push(
     "",
-    "## Kovra Collaboration Protocol",
-    buildLanguageRule(`${pack.goal}\n${roleInstruction ?? ""}\n${pack.nextStepInstruction}`),
-    "- Pick up directly from the current files on disk; do NOT revert valid progress made by the previous agent.",
-    "- Emit `[KOVRA_DECISION: <summary>]` for key choices and `[KOVRA_DEAD_END: <approach> | <reason>]` for failed attempts.",
+    `Continue directly from the current files on disk without reverting valid progress. ${buildLanguageNote(`${pack.goal}\n${roleInstruction ?? ""}\n${pack.nextStepInstruction}`)}`,
   );
 
   return sections.join("\n");

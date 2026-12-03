@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { extractVerificationExcerpt } from "./handoff-compiler.ts";
 import type { KovraOrchestrator, RunTaskOptions } from "./orchestrator.ts";
 import type { AgentRole, RoutingPolicy, TaskLedger } from "./types.ts";
 
@@ -25,6 +26,8 @@ export interface CreateTaskDagInput {
   baseBranch?: string;
   /** Maximum number of child workers executing concurrently (default 2, clamped 1..8). */
   maxParallel?: number;
+  originSessionId?: string;
+  projectId?: string;
   routingPolicy?: Partial<RoutingPolicy>;
   nodes: DagNodeInput[];
 }
@@ -276,6 +279,11 @@ export class KovraDagScheduler {
         this.orchestrator.config.defaultRoutingPolicy.preferredOrder,
     };
 
+    const resolvedProject = input.projectId
+      ? this.orchestrator.ledger.getProject(input.projectId)
+      : this.orchestrator.ledger.getProjectByRepoPath(input.repoPath);
+    const projectId = input.projectId ?? resolvedProject?.id;
+
     const parentTask = this.orchestrator.ledger.createTask({
       id: parentId,
       repoPath: input.repoPath,
@@ -288,6 +296,8 @@ export class KovraDagScheduler {
       acceptanceCriteria: input.acceptanceCriteria ?? [],
       verifyCommand: input.verifyCommand,
       status: "PENDING",
+      originSessionId: input.originSessionId,
+      projectId,
       maxParallel,
       routingPolicy: basePolicy,
       budget: { spentCostUsd: 0, spentTurns: 0 },
@@ -323,6 +333,8 @@ export class KovraDagScheduler {
         parentTaskId: parentId,
         dagKey: node.key,
         dependsOn: depTaskIds,
+        originSessionId: input.originSessionId,
+        projectId,
         preferredDriverId: node.driverId,
         preferredRole: node.role ?? "implement",
         routingPolicy: childPolicy,
@@ -842,7 +854,7 @@ export class KovraDagScheduler {
         let verification = await this.verifyParent(parentTaskId, command);
         if (stopped()) return unfinished();
         if (!verification.ok) {
-          const failureSnippet = [verification.stdout.trim(), verification.stderr.trim()].filter(Boolean).join("\n").slice(0, 1800);
+          const failureSnippet = extractVerificationExcerpt(verification, 2200);
           const repaired = await this.runParentTask(parentTaskId, {
             role: "fix",
             // The DAG owns its mandatory gate independently of the generic autoVerify option.

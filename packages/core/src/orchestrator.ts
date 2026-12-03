@@ -39,6 +39,7 @@ import type {
   WorkspaceMode,
 } from "./types.ts";
 import { detectWorkspaceOscillation, isQuotaErrorMessage, RunWatchdog } from "./watchdog.ts";
+import { runPeerConsultation } from "./peer-consultant.ts";
 
 export interface CreateTaskInput {
   repoPath: string;
@@ -49,6 +50,8 @@ export interface CreateTaskInput {
   workspaceMode?: WorkspaceMode;
   detachedHead?: boolean;
   reuseWorkspaceFromTaskId?: string;
+  originSessionId?: string;
+  projectId?: string;
   routingPolicy?: Partial<RoutingPolicy>;
   maxCostUsd?: number;
   maxTurns?: number;
@@ -575,6 +578,10 @@ export class KovraOrchestrator {
         input.routingPolicy?.preferredOrder ?? this.config.defaultRoutingPolicy.preferredOrder,
     };
 
+    const resolvedProject = input.projectId
+      ? this.ledger.getProject(input.projectId)
+      : this.ledger.getProjectByRepoPath(input.repoPath);
+
     const task = this.ledger.createTask({
       id: taskId,
       repoPath: input.repoPath,
@@ -587,6 +594,8 @@ export class KovraOrchestrator {
       acceptanceCriteria: input.acceptanceCriteria ?? [],
       verifyCommand: input.verifyCommand,
       status: "PENDING",
+      originSessionId: input.originSessionId,
+      projectId: input.projectId ?? resolvedProject?.id,
       routingPolicy,
       budget: {
         maxCostUsd: input.maxCostUsd,
@@ -778,8 +787,7 @@ export class KovraOrchestrator {
           !options.skipAutoVerify &&
           this.config.autoVerify &&
           task.verifyCommand &&
-          role !== "review" &&
-          role !== "research"
+          effectivePermissionMode !== "read-only"
         ) {
           execution.phase = "verification";
           this.transitionTaskStatus(taskId, "VERIFYING", null, null);
@@ -1447,254 +1455,25 @@ export class KovraOrchestrator {
 
   /**
    * Primitive 3: consult — lightweight read-only heterogeneous peer consultation ("ask a peer agent").
-   * Automatically handles quota/rate-limit errors by placing the limited driver in cooldown and failing over
-   * to another healthy peer rather than swallowing the error as "(no response)".
+   * Delegated to `runPeerConsultation` in `./peer-consultant.ts`.
    */
   async consult(taskId: string, options: ConsultOptions): Promise<ConsultationRecord> {
     const task = this.requireTask(taskId);
-    const lastDriver = task.runs.at(-1)?.driverId;
-    const snapshot =
-      options.includeDiff !== false
-        ? await this.workspace.captureSnapshot(task.worktreePath, task.branchName)
-        : undefined;
-
-    const useChinese = /[\u4e00-\u9fff]/.test(`${task.goal}\n${options.question}`);
-    const promptParts = [
-      `# Kovra Peer Consultation (Read-Only)`,
-      `Task Goal: ${task.goal}`,
-      "",
-      `## Question from Peer/Router`,
-      options.question,
-      "",
-      `Instructions: Do NOT modify files. Provide concise, concrete, high-signal technical advice. ${
-        useChinese
-          ? "Write your entire response in clear Simplified Chinese (keep code identifiers and paths as-is)."
-          : "Respond in the same language as the question."
-      }`,
-    ];
-
-    if (snapshot && (snapshot.changedFiles.length > 0 || snapshot.diffExcerpt)) {
-      promptParts.push(
-        "",
-        "## Current Workspace Snapshot",
-        `Changed files: ${snapshot.changedFiles.join(", ") || "(none)"}`,
-      );
-      if (snapshot.untrackedFiles.length > 0) {
-        promptParts.push(`New untracked files: ${snapshot.untrackedFiles.join(", ")}`);
-      }
-      if (snapshot.diffExcerpt) {
-        promptParts.push("```diff", snapshot.diffExcerpt, "```");
-      }
-    }
-    const promptText = promptParts.join("\n");
-
-    const triedDrivers = new Set<string>();
-    const failoverNotes: string[] = [];
-    let explicitDriverId = options.driverId;
-    let lastFailure = "No available peer driver returned a valid response";
-
-    for (let attempt = 0; attempt < 3; attempt += 1) {
-      let driver: AgentDriver;
-      try {
-        if (explicitDriverId) {
-          driver = await this.router.selectDriver({
-            role: "review",
-            policy: task.routingPolicy,
-            explicitDriverId,
-          });
-          explicitDriverId = undefined;
-        } else {
-          // Prefer a heterogeneous peer (different from lastDriver and not yet tried).
-          const preferExcluded = new Set<string>(triedDrivers);
-          if (lastDriver) preferExcluded.add(lastDriver);
-          try {
-            driver = await this.router.selectDriver({
-              role: "review",
-              policy: task.routingPolicy,
-              excludeDrivers: [...preferExcluded],
-            });
-          } catch {
-            // Fallback to any healthy driver not yet tried (e.g. independent read-only review on same engine).
-            driver = await this.router.selectDriver({
-              role: "review",
-              policy: task.routingPolicy,
-              excludeDrivers: [...triedDrivers],
-            });
-          }
-        }
-      } catch (selectErr) {
-        if (attempt > 0) {
-          throw new Error(
-            `Peer consultation failed after trying [${[...triedDrivers].join(", ")}]: ${lastFailure}`,
-          );
-        }
-        throw selectErr;
-      }
-
-      triedDrivers.add(driver.profile.id);
-      const runId = `cns_${randomUUID().slice(0, 8)}`;
-
-      this.bus.emit({
-        type: "consult.started",
-        taskId,
-        runId,
-        driverId: driver.profile.id,
-        timestamp: Date.now(),
-        data: { question: options.question, attempt: attempt + 1 },
-      });
-
-      const controller = new AbortController();
-      const inactivityTimeoutMs = Math.max(60_000, this.config.watchdog.stallTimeoutMs);
-      const totalTimeoutMs = Math.max(300_000, inactivityTimeoutMs * 3);
-      let timedOut = false;
-      const triggerTimeout = (): void => {
-        timedOut = true;
-        controller.abort();
-        void driver.interrupt?.(runId);
-      };
-      let idleTimer = setTimeout(triggerTimeout, inactivityTimeoutMs);
-      const resetIdleTimer = (): void => {
-        clearTimeout(idleTimer);
-        idleTimer = setTimeout(triggerTimeout, inactivityTimeoutMs);
-      };
-      const hardTimer = setTimeout(triggerTimeout, totalTimeoutMs);
-
-      let answer = "";
-      let sawCompleted = false;
-      let quotaFailure: { message: string; retryAfterSec?: number } | undefined;
-      let fatalError: string | undefined;
-
-      try {
-        const stream = driver.startRun({
-          runId,
-          taskId,
-          worktreePath: task.worktreePath,
-          prompt: promptText,
-          role: "review",
-          permissionMode: "read-only",
-          signal: controller.signal,
-        });
-
-        for await (const event of stream) {
-          resetIdleTimer();
-          if (event.type === "message") {
-            answer = event.text;
-          } else if (event.type === "completed") {
-            sawCompleted = true;
-            if (event.summary) {
-              answer = event.summary;
-            }
-          } else if (event.type === "permission_request") {
-            const allow = event.risk === "low";
-            await driver.respondPermission?.(runId, event.requestId, allow);
-          } else if (event.type === "quota_error") {
-            quotaFailure = { message: event.rawMessage, retryAfterSec: event.retryAfterSec };
-            controller.abort();
-            await driver.interrupt?.(runId);
-            break;
-          } else if (event.type === "error") {
-            if (isQuotaErrorMessage(event.message)) {
-              quotaFailure = { message: event.message };
-              controller.abort();
-              await driver.interrupt?.(runId);
-              break;
-            }
-            if (event.fatal) {
-              fatalError = event.message;
-              break;
-            }
-          }
-        }
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (isQuotaErrorMessage(msg)) {
-          quotaFailure = { message: msg };
-        } else {
-          fatalError = msg;
-        }
-      } finally {
-        clearTimeout(idleTimer);
-        clearTimeout(hardTimer);
-      }
-
-      if (timedOut && !sawCompleted) {
-        lastFailure = `${driver.profile.id} consultation timed out before final answer`;
-        failoverNotes.push(lastFailure);
-        continue;
-      }
-
-      if (quotaFailure) {
-        const cooldownSec = Math.max(
-          quotaFailure.retryAfterSec ?? 0,
-          this.config.watchdog.defaultCooldownSec,
-        );
-        const cd = this.ledger.setDriverCooldown(driver.profile.id, quotaFailure.message, cooldownSec);
-        this.bus.emit({
-          type: "watchdog.alert",
-          taskId,
-          runId,
-          driverId: driver.profile.id,
-          timestamp: Date.now(),
-          data: { action: "failover", reason: "RATE_LIMITED", detail: quotaFailure.message },
-        });
-        this.bus.emit({
-          type: "driver.cooldown",
-          taskId,
-          driverId: driver.profile.id,
-          timestamp: Date.now(),
-          data: { reason: cd.reason, untilTs: cd.untilTs },
-        });
-        lastFailure = `${driver.profile.id} rate-limited: ${quotaFailure.message}`;
-        failoverNotes.push(lastFailure);
-        continue;
-      }
-
-      if (fatalError) {
-        lastFailure = `${driver.profile.id} error: ${fatalError}`;
-        failoverNotes.push(lastFailure);
-        continue;
-      }
-
-      const trimmed = answer.trim();
-      if (!trimmed) {
-        lastFailure = `${driver.profile.id} returned empty response`;
-        failoverNotes.push(lastFailure);
-        continue;
-      }
-
-      const finalAnswer =
-        failoverNotes.length > 0
-          ? `[Failover note: ${failoverNotes.join("; ")} — answered by ${driver.profile.id}]\n\n${trimmed}`
-          : trimmed;
-
-      const record: ConsultationRecord = {
-        id: `consult_${randomUUID().slice(0, 8)}`,
-        taskId,
-        driverId: driver.profile.id,
+    return runPeerConsultation(
+      {
+        ledger: this.ledger,
+        router: this.router,
+        workspace: this.workspace,
+        bus: this.bus,
+        config: this.config,
+      },
+      {
+        task,
+        driverId: options.driverId,
         question: options.question,
-        answer: finalAnswer,
-        createdAt: Date.now(),
-      };
-
-      this.ledger.addConsultation(record);
-      this.ledger.appendEvent({
-        taskId,
-        driverId: driver.profile.id,
-        eventType: "consult.completed",
-        payload: record,
-      });
-      this.bus.emit({
-        type: "consult.completed",
-        taskId,
-        driverId: driver.profile.id,
-        timestamp: record.createdAt,
-        data: { consultationId: record.id, question: record.question, answer: record.answer },
-      });
-
-      return record;
-    }
-
-    throw new Error(`Peer consultation failed on task ${taskId}: ${lastFailure}`);
+        includeDiff: options.includeDiff,
+      },
+    );
   }
 
   /**
@@ -1885,9 +1664,8 @@ export class KovraOrchestrator {
             recentEvents: this.ledger.getTaskEvents(taskId, 30),
             repoMemory: this.ledger.listMemory(currentTask.repoPath, 10),
             nextStepInstruction:
-              "Perform a strict code review of the current workspace diff against the goal and acceptance criteria. " +
-              "Do NOT edit files. If everything is solid, include `[REVIEW_APPROVED]` in your final response. " +
-              "Otherwise include `[REVIEW_CHANGES_REQUESTED]` followed by concrete, actionable defects.",
+              "Review the workspace changes against the goal and acceptance criteria without editing files. " +
+              "Start your final response with `[REVIEW_APPROVED]` if everything is solid, or `[REVIEW_CHANGES_REQUESTED]` followed by concrete defects with file paths.",
           });
           this.assertExecutionCurrent(execution);
           this.ledger.saveHandoff(reviewPack);
@@ -1896,6 +1674,7 @@ export class KovraOrchestrator {
             driverId: options.reviewerDriver,
             role: "review",
             permissionMode: "read-only",
+            skipAutoVerify: true,
             handoffPack: reviewPack,
             excludeDrivers: !options.reviewerDriver && implementerId ? [implementerId] : [],
           }, execution);
@@ -1905,7 +1684,9 @@ export class KovraOrchestrator {
           const reviewRun = afterReview.runs.at(-1);
           const reviewSummary = reviewRun?.summary ?? "";
 
-          if (/\[REVIEW_APPROVED\]/i.test(reviewSummary) || !/\[REVIEW_CHANGES_REQUESTED\]/i.test(reviewSummary)) {
+          const explicitlyApproved =
+            /\[REVIEW_APPROVED\]/i.test(reviewSummary) && !/\[REVIEW_CHANGES_REQUESTED\]/i.test(reviewSummary);
+          if (explicitlyApproved) {
             return afterReview;
           }
 

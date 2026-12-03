@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,6 +13,8 @@ import {
   OpenAiCompatibleClient,
   type AgentRole,
   type KovraSystemEvent,
+  type ProjectWorkspacePolicy,
+  type RecallSourceType,
 } from "../../core/src/index.ts";
 import type { KovraRuntime } from "./config.ts";
 
@@ -105,7 +107,7 @@ export class KovraDaemonServer {
     const path = url.pathname;
 
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET,POST,DELETE,OPTIONS");
+    res.setHeader("Access-Control-Allow-Methods", "GET,POST,PATCH,DELETE,OPTIONS");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type");
 
     if (method === "OPTIONS") {
@@ -152,12 +154,155 @@ export class KovraDaemonServer {
       }
 
       // === Super Brain Endpoints ===
+      if (method === "GET" && path === "/projects") {
+        this.runtime.ledger.ensureProjectForRepoPath(this.runtime.repoPath);
+        const projects = this.runtime.ledger.listProjects();
+        sendJson(res, 200, { projects, defaultRepoPath: this.runtime.repoPath });
+        return;
+      }
+
+      if (method === "POST" && path === "/projects") {
+        const body = await readJsonBody(req);
+        if (typeof body.repoPath !== "string" || !body.repoPath.trim()) {
+          sendJson(res, 400, { error: "Field 'repoPath' is required" });
+          return;
+        }
+        const resolvedPath = resolve(body.repoPath.trim());
+        if (!existsSync(resolvedPath) || !statSync(resolvedPath).isDirectory()) {
+          sendJson(res, 400, { error: `Directory does not exist: ${resolvedPath}` });
+          return;
+        }
+        const policy: ProjectWorkspacePolicy =
+          body.defaultWorkspacePolicy === "isolated" || body.defaultWorkspacePolicy === "local-inplace"
+            ? body.defaultWorkspacePolicy
+            : "auto";
+        const project = this.runtime.ledger.ensureProjectForRepoPath(resolvedPath, {
+          name: typeof body.name === "string" ? body.name : undefined,
+          defaultWorkspacePolicy: policy,
+          defaultVerifyCommand: typeof body.defaultVerifyCommand === "string" ? body.defaultVerifyCommand : undefined,
+        });
+        this.runtime.bus.emit({
+          type: "project.updated",
+          timestamp: Date.now(),
+          data: { action: "upserted", project },
+        });
+        sendJson(res, 201, { project });
+        return;
+      }
+
+      const projectMatch = /^\/projects\/([^/]+)$/.exec(path);
+      if (method === "PATCH" && projectMatch) {
+        const projectId = decodeURIComponent(projectMatch[1]);
+        const body = await readJsonBody(req);
+        const policy: ProjectWorkspacePolicy | undefined =
+          body.defaultWorkspacePolicy === "auto" ||
+          body.defaultWorkspacePolicy === "isolated" ||
+          body.defaultWorkspacePolicy === "local-inplace"
+            ? body.defaultWorkspacePolicy
+            : undefined;
+        const updated = this.runtime.ledger.updateProject(projectId, {
+          name: typeof body.name === "string" ? body.name : undefined,
+          defaultWorkspacePolicy: policy,
+          defaultVerifyCommand:
+            body.defaultVerifyCommand === null
+              ? null
+              : typeof body.defaultVerifyCommand === "string"
+                ? body.defaultVerifyCommand
+                : undefined,
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: `Project not found: ${projectId}` });
+          return;
+        }
+        this.runtime.bus.emit({
+          type: "project.updated",
+          timestamp: Date.now(),
+          data: { action: "updated", project: updated },
+        });
+        sendJson(res, 200, { project: updated });
+        return;
+      }
+
+      if (method === "DELETE" && projectMatch) {
+        const projectId = decodeURIComponent(projectMatch[1]);
+        const existing = this.runtime.ledger.getProject(projectId);
+        if (!existing) {
+          sendJson(res, 404, { error: `Project not found: ${projectId}` });
+          return;
+        }
+        if (resolve(existing.repoPath) === resolve(this.runtime.repoPath)) {
+          sendJson(res, 400, { error: "Cannot remove the daemon's primary startup repository project." });
+          return;
+        }
+        this.runtime.ledger.deleteProject(projectId);
+        this.runtime.bus.emit({
+          type: "project.updated",
+          timestamp: Date.now(),
+          data: { action: "deleted", projectId },
+        });
+        sendJson(res, 200, { ok: true, deleted: projectId });
+        return;
+      }
+
+      if (method === "GET" && path === "/brain/sessions") {
+        sendJson(res, 200, { sessions: this.runtime.brain.listSessions(60) });
+        return;
+      }
+
+      if (method === "POST" && path === "/brain/sessions") {
+        const body = await readJsonBody(req);
+        const session = this.runtime.brain.createSession({
+          title: typeof body.title === "string" ? body.title : undefined,
+          projectScopeId: typeof body.projectScopeId === "string" ? body.projectScopeId : undefined,
+        });
+        sendJson(res, 201, { session });
+        return;
+      }
+
+      const sessionReadMatch = /^\/brain\/sessions\/([^/]+)\/read$/.exec(path);
+      if (method === "POST" && sessionReadMatch) {
+        const sessionId = decodeURIComponent(sessionReadMatch[1]);
+        this.runtime.brain.markSessionRead(sessionId);
+        sendJson(res, 200, { ok: true, sessionId });
+        return;
+      }
+
+      const sessionMatch = /^\/brain\/sessions\/([^/]+)$/.exec(path);
+      if (method === "PATCH" && sessionMatch) {
+        const sessionId = decodeURIComponent(sessionMatch[1]);
+        const body = await readJsonBody(req);
+        const session = this.runtime.brain.updateSession(sessionId, {
+          title: typeof body.title === "string" ? body.title : undefined,
+          projectScopeId:
+            body.projectScopeId === null
+              ? null
+              : typeof body.projectScopeId === "string"
+                ? body.projectScopeId
+                : undefined,
+        });
+        sendJson(res, 200, { session });
+        return;
+      }
+
+      if (method === "DELETE" && sessionMatch) {
+        const sessionId = decodeURIComponent(sessionMatch[1]);
+        this.runtime.brain.deleteSession(sessionId);
+        sendJson(res, 200, { ok: true, deleted: sessionId });
+        return;
+      }
+
       if (method === "GET" && path === "/brain/state") {
+        const requestedSessionId = url.searchParams.get("sessionId")?.trim() || "default";
+        const activeSession = this.runtime.brain.getSession(requestedSessionId);
+        this.runtime.ledger.ensureProjectForRepoPath(this.runtime.repoPath);
         sendJson(res, 200, {
           config: this.runtime.brain.getConfigSummary(),
-          compaction: this.runtime.brain.getCompactionState() ?? null,
+          compaction: this.runtime.brain.getCompactionState(activeSession.id) ?? null,
           activeWorkers: this.runtime.brain.getActiveWorkers(),
-          messages: this.runtime.brain.getHistory(80),
+          activeSessionId: activeSession.id,
+          sessions: this.runtime.brain.listSessions(60),
+          projects: this.runtime.ledger.listProjects(),
+          messages: this.runtime.brain.getHistory(80, activeSession.id),
           repoPath: this.runtime.repoPath,
         });
         return;
@@ -169,7 +314,17 @@ export class KovraDaemonServer {
           sendJson(res, 400, { error: "Field 'message' is required" });
           return;
         }
-        const result = await this.runtime.brain.chat(body.message.trim());
+        const sessionId = typeof body.sessionId === "string" && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+        const projectScopeId =
+          body.projectScopeId === null
+            ? null
+            : typeof body.projectScopeId === "string"
+              ? body.projectScopeId.trim() || null
+              : undefined;
+        const result = await this.runtime.brain.chat(body.message.trim(), {
+          sessionId,
+          projectScopeId,
+        });
         sendJson(res, 200, result);
         return;
       }
@@ -217,8 +372,10 @@ export class KovraDaemonServer {
       }
 
       if (method === "POST" && path === "/brain/reset") {
-        this.runtime.brain.resetHistory();
-        sendJson(res, 200, { ok: true });
+        const body = await readJsonBody(req).catch(() => ({} as Record<string, unknown>));
+        const sessionId = typeof body.sessionId === "string" && body.sessionId.trim() ? body.sessionId.trim() : undefined;
+        this.runtime.brain.resetHistory(sessionId);
+        sendJson(res, 200, { ok: true, sessionId: sessionId ?? "all" });
         return;
       }
 
@@ -478,8 +635,15 @@ export class KovraDaemonServer {
           body.workspaceMode === "isolated"
             ? body.workspaceMode
             : undefined;
+        const explicitProject =
+          typeof body.projectId === "string" && body.projectId.trim()
+            ? this.runtime.ledger.getProject(body.projectId.trim())
+            : undefined;
+        const taskRepoPath = explicitProject?.repoPath ?? (typeof body.repoPath === "string" ? body.repoPath : this.runtime.repoPath);
         const task = await this.runtime.orchestrator.createTask({
-          repoPath: typeof body.repoPath === "string" ? body.repoPath : this.runtime.repoPath,
+          repoPath: taskRepoPath,
+          projectId: explicitProject?.id,
+          originSessionId: typeof body.originSessionId === "string" ? body.originSessionId : undefined,
           goal: body.goal.trim(),
           workspaceMode,
           detachedHead: body.detachedHead === true || body.detached === true,
@@ -871,31 +1035,101 @@ export class KovraDaemonServer {
 
       if (method === "GET" && path === "/memory") {
         const repoPath = url.searchParams.get("repoPath") ?? this.runtime.repoPath;
-        const entries = this.runtime.ledger.listMemory(repoPath, 50);
-        sendJson(res, 200, { entries });
+        const includeAllRepos = url.searchParams.get("all") === "1" || url.searchParams.get("all") === "true";
+        const pinnedOnly = url.searchParams.get("pinned") === "1" || url.searchParams.get("pinned") === "true";
+        const limit = Number(url.searchParams.get("limit") ?? 100);
+        const entries = this.runtime.ledger.listMemory(
+          repoPath,
+          Number.isFinite(limit) ? Math.max(1, Math.min(200, Math.floor(limit))) : 100,
+          { pinnedOnly, includeAllRepos },
+        );
+        const stats = this.runtime.ledger.getMemoryStats(includeAllRepos ? undefined : repoPath);
+        sendJson(res, 200, { entries, stats });
+        return;
+      }
+
+      if (method === "GET" && path === "/memory/recall") {
+        const q = (url.searchParams.get("q") ?? "").trim();
+        const repoPath = url.searchParams.get("repoPath") ?? this.runtime.repoPath;
+        const scopeParam = url.searchParams.get("scope");
+        const scope =
+          scopeParam === "repo" || scopeParam === "global" || scopeParam === "all" ? scopeParam : "all";
+        const typesParam = url.searchParams.get("types");
+        const validTypes = new Set<RecallSourceType>(["memory", "decision", "dead_end", "task", "conversation"]);
+        const types = typesParam
+          ? (typesParam
+              .split(",")
+              .map((s) => s.trim())
+              .filter((t) => validTypes.has(t as RecallSourceType)) as RecallSourceType[])
+          : undefined;
+        const limit = Number(url.searchParams.get("limit") ?? 12);
+        const recordUsage = url.searchParams.get("recordUsage") === "1" || url.searchParams.get("recordUsage") === "true";
+        const hits = q
+          ? this.runtime.ledger.recallMemory({
+              query: q,
+              repoPath,
+              scope,
+              types: types && types.length > 0 ? types : undefined,
+              limit: Number.isFinite(limit) ? limit : 12,
+              recordUsage,
+            })
+          : [];
+        const stats = this.runtime.ledger.getMemoryStats(repoPath);
+        sendJson(res, 200, { query: q, hits, stats });
         return;
       }
 
       if (method === "POST" && path === "/memory") {
         const body = await readJsonBody(req);
-        if (typeof body.key !== "string" || typeof body.content !== "string") {
+        if (typeof body.key !== "string" || !body.key.trim() || typeof body.content !== "string") {
           sendJson(res, 400, { error: "Fields 'key' and 'content' are required" });
           return;
         }
         const now = Date.now();
-        const entry = {
+        const saved = this.runtime.ledger.upsertMemory({
           id: `mem_${randomUUID().slice(0, 8)}`,
-          repoPath: typeof body.repoPath === "string" ? body.repoPath : this.runtime.repoPath,
+          repoPath: typeof body.repoPath === "string" && body.repoPath.trim() ? body.repoPath.trim() : this.runtime.repoPath,
           scope: (body.scope === "global" ? "global" : "repo") as "repo" | "global",
-          key: body.key,
+          key: body.key.trim(),
           content: body.content,
-          tags: Array.isArray(body.tags) ? body.tags.map(String) : [],
+          tags: Array.isArray(body.tags) ? body.tags.map(String).filter(Boolean) : [],
+          pinned: typeof body.pinned === "boolean" ? body.pinned : undefined,
           authorDriver: typeof body.authorDriver === "string" ? body.authorDriver : "human",
           createdAt: now,
           updatedAt: now,
-        };
-        this.runtime.ledger.upsertMemory(entry);
-        sendJson(res, 201, { entry });
+        });
+        sendJson(res, 201, { entry: saved });
+        return;
+      }
+
+      const memPatchMatch = /^\/memory\/([^/]+)$/.exec(path);
+      if (method === "PATCH" && memPatchMatch) {
+        const id = decodeURIComponent(memPatchMatch[1]);
+        const body = await readJsonBody(req);
+        const updated = this.runtime.ledger.updateMemory(id, {
+          key: typeof body.key === "string" ? body.key : undefined,
+          content: typeof body.content === "string" ? body.content : undefined,
+          scope: body.scope === "global" || body.scope === "repo" ? body.scope : undefined,
+          tags: Array.isArray(body.tags) ? body.tags.map(String).filter(Boolean) : undefined,
+          pinned: typeof body.pinned === "boolean" ? body.pinned : undefined,
+        });
+        if (!updated) {
+          sendJson(res, 404, { error: `Memory not found: ${id}` });
+          return;
+        }
+        sendJson(res, 200, { entry: updated });
+        return;
+      }
+
+      const memDelMatch = /^\/memory\/([^/]+)$/.exec(path);
+      if (method === "DELETE" && memDelMatch) {
+        const id = decodeURIComponent(memDelMatch[1]);
+        const deleted = this.runtime.ledger.deleteMemory(id);
+        if (!deleted) {
+          sendJson(res, 404, { error: `Memory not found: ${id}` });
+          return;
+        }
+        sendJson(res, 200, { ok: true, id });
         return;
       }
 

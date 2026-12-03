@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
+import { extractVerificationExcerpt } from "./handoff-compiler.ts";
 import type { KovraOrchestrator } from "./orchestrator.ts";
 import type {
   DriverHealth,
@@ -307,13 +308,20 @@ export function buildRouterPrompt(ctx: RouterContext): string {
     .join("\n");
 
   const verifyBlock = ctx.lastVerification
-    ? `Last Verification (${ctx.lastVerification.ok ? "PASS" : "FAIL"}): ${ctx.lastVerification.command}\n${ctx.lastVerification.stdout.slice(0, 400)}\n${ctx.lastVerification.stderr.slice(0, 400)}`
+    ? `Last Verification (${ctx.lastVerification.ok ? "PASS" : "FAIL"}, exit ${ctx.lastVerification.exitCode}): ${ctx.lastVerification.command}\n${extractVerificationExcerpt(ctx.lastVerification, 1400)}`
     : ctx.task.verifyCommand
       ? `Verify command configured (not yet verified on latest changes): ${ctx.task.verifyCommand}`
       : "No verify command configured.";
 
+  const verifyShell = process.platform === "win32" ? "cmd.exe" : "sh";
+
   return `You are Kovra Super-Agent Router (step ${ctx.step}/${ctx.maxSteps}).
-Your job is NOT to write code directly. You dynamically choose the single best NEXT primitive action to move this task toward completion using heterogeneous agents.
+Do not write code directly. Choose the single best next primitive action to move this task forward.
+
+<environment_context>
+  <os>${process.platform}</os>
+  <verify_shell>${verifyShell}</verify_shell>
+</environment_context>
 
 ## Available Healthy Drivers
 ${readyDrivers || "(none)"}

@@ -20,7 +20,7 @@
             <span class="repo-chip" id="repoLabel">...</span>
           </div>
           <div class="brand-actions">
-            <button type="button" class="icon-btn" id="btnNewThread" title="新建工作区线程 (N)">＋</button>
+            <button type="button" class="icon-btn" id="btnNewThread" title="新建主控对话 (N)">＋</button>
             <button type="button" class="icon-btn" id="btnCollapseSidebar" title="收起侧边栏 (Ctrl+B)">◧</button>
           </div>
         </div>
@@ -30,7 +30,7 @@
             type="text"
             id="sidebarSearch"
             class="sidebar-search"
-            placeholder="搜索工作区或分支…  Ctrl+K"
+            placeholder="搜索对话或项目任务…  Ctrl+K"
             autocomplete="off"
           />
         </div>
@@ -42,21 +42,20 @@
         </div>
       </div>
 
-      <!-- Pinned Super Brain Entry -->
+      <!-- Super-Agent Conversations Section -->
       <div class="sidebar-pinned">
-        <button type="button" class="thread-item thread-brain active" id="navSuperBrain">
-          <span class="thread-icon">✦</span>
-          <div class="thread-item-body">
-            <div class="thread-item-head">
-              <span class="thread-title">Super Brain 总控</span>
-              <span class="status-dot dot-ok" id="brainNavDot"></span>
-            </div>
-            <div class="thread-sub" id="brainNavSub">多任务规划 · 并行 DAG · 自动接力</div>
-          </div>
-        </button>
+        <div class="sidebar-section-head">
+          <button type="button" class="section-head-btn" id="navSuperBrain" title="回到当前 Super-Agent 对话">
+            <span class="status-dot dot-ok" id="brainNavDot"></span>
+            <span>✦ 对话</span>
+            <span class="section-sub" id="brainNavSub"></span>
+          </button>
+          <button type="button" class="btn-subtle" id="btnNewSessionInline" title="开启新话题对话">＋ 新对话</button>
+        </div>
+        <div class="session-list" id="sessionList"></div>
       </div>
 
-      <!-- Inbox Thread / Workspace List -->
+      <!-- Project-Grouped Tasks List -->
       <div class="sidebar-scroll" id="sidebarList"></div>
 
       <!-- Sidebar Footer: Fleet Status + Stop All + Settings -->
@@ -207,14 +206,65 @@
     <div class="modal">
       <div class="modal-header">
         <div class="modal-tabs">
-          <button type="button" class="tab-btn active" data-settings-tab="fleet">引擎池 & 事件流</button>
+          <button type="button" class="tab-btn active" data-settings-tab="projects">项目管理</button>
+          <button type="button" class="tab-btn" data-settings-tab="memory">记忆库</button>
+          <button type="button" class="tab-btn" data-settings-tab="fleet">引擎池 & 事件流</button>
           <button type="button" class="tab-btn" data-settings-tab="brain">超级大脑模型</button>
           <button type="button" class="tab-btn" data-settings-tab="autonomy">定时巡检与通知</button>
         </div>
         <button type="button" class="icon-btn" id="btnCloseSettings">✕</button>
       </div>
 
-      <div class="modal-body" id="settings-fleet">
+      <div class="modal-body" id="settings-projects">
+        <div class="sys-label">已注册本地项目（工作区隔离由 Kovra 按项目策略自动托管）</div>
+        <div id="projectSettingsList" class="driver-list"></div>
+        <div class="field-row" style="margin-top:8px">
+          <input id="prjAddPath" class="mini-input" placeholder="本地仓库绝对路径（如 D:/code/my-app）" style="flex:2" />
+          <input id="prjAddName" class="mini-input" placeholder="显示名称（可选）" style="flex:1" />
+        </div>
+        <div class="field-row">
+          <select id="prjAddPolicy" class="mini-select" style="flex:1">
+            <option value="auto">工作区策略：自动沙箱（推荐）</option>
+            <option value="isolated">始终隔离沙箱</option>
+            <option value="local-inplace">单任务优先就地修改（带快照保护）</option>
+          </select>
+          <input id="prjAddVerify" class="mini-input" placeholder="默认验收命令（可选，如 npm test）" style="flex:1.4" />
+          <button class="btn-primary" id="btnAddProject" type="button">添加项目</button>
+        </div>
+        <div class="muted" id="prjHint"></div>
+      </div>
+
+      <div class="modal-body hidden" id="settings-memory">
+        <div class="panel-toolbar">
+          <span class="sys-label" style="margin:0">FTS5 按需记忆与历史检索（置顶记忆常驻大脑，其余按需召回）</span>
+          <span class="muted" id="memoryStatsText"></span>
+        </div>
+        <div class="field-row">
+          <input id="memSearchInput" class="mini-input" placeholder="全文检索记忆、任务决策、避坑记录与历史对话…" style="flex:1" />
+          <button class="btn-outline" id="btnSearchMemory" type="button">检索</button>
+          <button class="btn-subtle" id="btnClearMemorySearch" type="button">全部</button>
+        </div>
+        <div id="memoryList" class="memory-list"></div>
+        <hr class="md-hr" />
+        <div class="sys-label">新增 / 更新记忆（同 Key 自动覆盖）</div>
+        <div class="field-row">
+          <input id="memAddKey" class="mini-input" placeholder="标识 Key（如 no-lodash、windows-shell）" style="flex:1.2" />
+          <select id="memAddScope" class="mini-select">
+            <option value="repo">当前项目</option>
+            <option value="global">全局通用</option>
+          </select>
+          <label class="mini-check" title="置顶后常驻注入大脑 System Prompt">
+            <input type="checkbox" id="memAddPinned" /> 置顶
+          </label>
+        </div>
+        <div class="field-row">
+          <input id="memAddContent" class="mini-input" placeholder="输入需要记住的规范、偏好或避坑经验…" style="flex:1" />
+          <button class="btn-primary" id="btnAddMemory" type="button">保存记忆</button>
+        </div>
+        <div class="muted" id="memHint"></div>
+      </div>
+
+      <div class="modal-body hidden" id="settings-fleet">
         <div class="sys-label">异构执行引擎池（含历史运行统计与冷却状态）</div>
         <div id="driverList" class="driver-list"></div>
         <div class="panel-toolbar" style="margin-top:6px">

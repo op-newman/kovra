@@ -49,6 +49,34 @@ export type WorkspaceMode =
   | "local-inplace"
   | "isolated";
 
+export type ProjectWorkspacePolicy = "auto" | "isolated" | "local-inplace";
+
+export interface ProjectRecord {
+  id: string;
+  name: string;
+  repoPath: string;
+  defaultWorkspacePolicy: ProjectWorkspacePolicy;
+  defaultVerifyCommand?: string;
+  createdAt: number;
+  updatedAt: number;
+  lastUsedAt: number;
+}
+
+export interface BrainSessionRecord {
+  id: string;
+  title: string;
+  projectScopeId?: string;
+  unreadCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface WorkspaceStrategyDecision {
+  workspaceMode: WorkspaceMode;
+  detachedHead: boolean;
+  reason: string;
+}
+
 export interface WorkspaceProjectConfig {
   /** Extra gitignored files/dirs copied from main repo into new isolated worktrees (in addition to `.worktreeinclude`). */
   includeFiles?: string[];
@@ -268,6 +296,8 @@ export interface TaskLedger {
   parentTaskId?: string;
   dagKey?: string;
   dependsOn?: string[];
+  originSessionId?: string;
+  projectId?: string;
   preferredDriverId?: string;
   preferredRole?: AgentRole;
   maxParallel?: number;
@@ -293,8 +323,53 @@ export interface MemoryEntry {
   content: string;
   tags: string[];
   authorDriver: string;
+  /** Pinned memories are always injected into the Brain system prompt (capped); unpinned entries live in on-demand recall. */
+  pinned?: boolean;
+  /** Citation/recall telemetry used for Codex-style relevance boosting and stale-memory decay. */
+  usageCount?: number;
+  lastUsedAt?: number;
   createdAt: number;
   updatedAt: number;
+}
+
+export type RecallSourceType = "memory" | "decision" | "dead_end" | "task" | "conversation";
+
+export interface RecallSearchOptions {
+  query: string;
+  repoPath?: string;
+  scope?: "repo" | "global" | "all";
+  types?: RecallSourceType[];
+  limit?: number;
+  /** Unpinned memories unused longer than this window decay in rank (default 180 days). */
+  maxUnusedDays?: number;
+  /** Increment usage telemetry on returned memory entries (default true). */
+  recordUsage?: boolean;
+}
+
+export interface RecallHit {
+  refId: string;
+  sourceType: RecallSourceType;
+  title: string;
+  snippet: string;
+  repoPath?: string;
+  scope?: "repo" | "global";
+  taskId?: string;
+  sessionId?: string;
+  messageSeq?: number;
+  pinned?: boolean;
+  usageCount?: number;
+  createdAt: number;
+  updatedAt: number;
+  score: number;
+}
+
+export interface MemoryStats {
+  totalMemories: number;
+  pinnedMemories: number;
+  decisions: number;
+  deadEnds: number;
+  tasks: number;
+  conversations: number;
 }
 
 export interface DriverCooldown {
@@ -533,6 +608,8 @@ export interface KovraSystemEvent {
     | "brain.tool_call"
     | "brain.compacted"
     | "brain.error"
+    | "brain.session_updated"
+    | "project.updated"
     | "trigger.fired"
     | "notification.sent"
     | "driver.cooldown"
@@ -557,6 +634,7 @@ export interface BrainConfig {
 
 export interface BrainMessageRecord {
   id: string;
+  sessionId?: string;
   role: "user" | "assistant" | "system_event";
   content: string;
   toolCalls?: unknown[];

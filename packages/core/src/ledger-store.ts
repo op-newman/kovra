@@ -1,14 +1,38 @@
+import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import {
+  initLedgerSchema,
+  type BrainMessageRow,
+  type BrainSessionRow,
+  type ConsultationRow,
+  type CooldownRow,
+  type DeadEndRow,
+  type DecisionRow,
+  type EscalationRow,
+  type EventRow,
+  type HandoffRow,
+  type ProjectRow,
+  type RunRow,
+  type TaskRow,
+  type TriggerRow,
+} from "./ledger-schema.ts";
+import { MemoryRecallStore } from "./memory-recall-store.ts";
 import type {
   BrainMessageRecord,
+  BrainSessionRecord,
   ConsultationRecord,
   DeadEndEntry,
   DriverCooldown,
   EscalationEntry,
   HandoffPack,
   MemoryEntry,
+  MemoryStats,
+  ProjectRecord,
+  ProjectWorkspacePolicy,
+  RecallHit,
+  RecallSearchOptions,
   RoutingPolicy,
   RunRecord,
   StoredEvent,
@@ -20,356 +44,26 @@ import type {
   TriggerRecord,
 } from "./types.ts";
 
-interface TaskRow {
-  id: string;
-  repo_path: string;
-  worktree_path: string;
-  branch_name: string;
-  workspace_mode: string | null;
-  workspace_port: number | null;
-  detached_head: number | null;
-  goal: string;
-  acceptance_criteria_json: string;
-  verify_command: string | null;
-  status: string;
-  active_run_id: string | null;
-  active_driver_id: string | null;
-  parent_task_id: string | null;
-  dag_key: string | null;
-  depends_on_json: string | null;
-  preferred_driver_id: string | null;
-  preferred_role: string | null;
-  max_parallel: number | null;
-  integrated_at: number | null;
-  integration_commit: string | null;
-  routing_policy_json: string;
-  budget_json: string;
-  created_at: number;
-  updated_at: number;
-}
-
-interface RunRow {
-  id: string;
-  task_id: string;
-  driver_id: string;
-  role: string;
-  status: string;
-  started_at: number;
-  ended_at: number | null;
-  summary: string | null;
-  error_message: string | null;
-  usage_json: string;
-  handoff_in_id: string | null;
-  base_checkpoint_ref: string | null;
-  checkpoint_ref: string | null;
-  checkpoint_tree_sha: string | null;
-  verified_ok: number | null;
-}
-
-interface DecisionRow {
-  id: string;
-  task_id: string;
-  run_id: string | null;
-  author_driver: string;
-  summary: string;
-  created_at: number;
-}
-
-interface DeadEndRow {
-  id: string;
-  task_id: string;
-  run_id: string | null;
-  driver: string;
-  approach: string;
-  reason: string;
-  created_at: number;
-}
-
-interface HandoffRow {
-  id: string;
-  task_id: string;
-  from_driver: string;
-  to_driver: string | null;
-  reason: string;
-  pack_json: string;
-  created_at: number;
-}
-
-interface EventRow {
-  seq: number;
-  task_id: string;
-  run_id: string | null;
-  driver_id: string | null;
-  event_type: string;
-  payload_json: string;
-  created_at: number;
-}
-
-interface MemoryRow {
-  id: string;
-  repo_path: string;
-  scope: string;
-  key: string;
-  content: string;
-  tags_json: string;
-  author_driver: string;
-  created_at: number;
-  updated_at: number;
-}
-
-interface CooldownRow {
-  driver_id: string;
-  reason: string;
-  until_ts: number;
-  updated_at: number;
-}
-
-interface EscalationRow {
-  id: string;
-  task_id: string;
-  question: string;
-  reason: string;
-  options_json: string | null;
-  status: string;
-  answer: string | null;
-  created_at: number;
-  resolved_at: number | null;
-}
-
-interface ConsultationRow {
-  id: string;
-  task_id: string;
-  driver_id: string;
-  question: string;
-  answer: string;
-  created_at: number;
-}
-
-interface BrainMessageRow {
-  seq: number;
-  id: string;
-  role: string;
-  content: string;
-  tool_calls_json: string | null;
-  created_at: number;
-}
-
-interface TriggerRow {
-  id: string;
-  name: string;
-  kind: string;
-  enabled: number;
-  interval_sec: number;
-  command: string | null;
-  prompt: string | null;
-  last_run_at: number | null;
-  last_status: string | null;
-  last_output: string | null;
-  created_at: number;
-}
+export { extractRecallTokens, MemoryRecallStore } from "./memory-recall-store.ts";
 
 export class LedgerStore {
   private readonly db: DatabaseSync;
+  private readonly recall: MemoryRecallStore;
 
   constructor(dbPath: string) {
     if (dbPath !== ":memory:") {
       mkdirSync(dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
-    this.initSchema();
-  }
-
-  private initSchema(): void {
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA busy_timeout = 5000;
-      PRAGMA foreign_keys = ON;
-
-      CREATE TABLE IF NOT EXISTS tasks (
-        id TEXT PRIMARY KEY,
-        repo_path TEXT NOT NULL,
-        worktree_path TEXT NOT NULL,
-        branch_name TEXT NOT NULL,
-        workspace_mode TEXT,
-        workspace_port INTEGER,
-        detached_head INTEGER,
-        goal TEXT NOT NULL,
-        acceptance_criteria_json TEXT NOT NULL,
-        verify_command TEXT,
-        status TEXT NOT NULL,
-        active_run_id TEXT,
-        active_driver_id TEXT,
-        parent_task_id TEXT,
-        dag_key TEXT,
-        depends_on_json TEXT NOT NULL DEFAULT '[]',
-        preferred_driver_id TEXT,
-        preferred_role TEXT,
-        max_parallel INTEGER,
-        integrated_at INTEGER,
-        integration_commit TEXT,
-        routing_policy_json TEXT NOT NULL,
-        budget_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS runs (
-        id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-        driver_id TEXT NOT NULL,
-        role TEXT NOT NULL,
-        status TEXT NOT NULL,
-        started_at INTEGER NOT NULL,
-        ended_at INTEGER,
-        summary TEXT,
-        error_message TEXT,
-        usage_json TEXT NOT NULL,
-        handoff_in_id TEXT,
-        base_checkpoint_ref TEXT,
-        checkpoint_ref TEXT,
-        checkpoint_tree_sha TEXT,
-        verified_ok INTEGER
-      );
-
-      CREATE TABLE IF NOT EXISTS decisions (
-        id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-        run_id TEXT,
-        author_driver TEXT NOT NULL,
-        summary TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS dead_ends (
-        id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-        run_id TEXT,
-        driver TEXT NOT NULL,
-        approach TEXT NOT NULL,
-        reason TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS handoffs (
-        id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-        from_driver TEXT NOT NULL,
-        to_driver TEXT,
-        reason TEXT NOT NULL,
-        pack_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        task_id TEXT NOT NULL,
-        run_id TEXT,
-        driver_id TEXT,
-        event_type TEXT NOT NULL,
-        payload_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_events_task_seq ON events(task_id, seq);
-
-      CREATE TABLE IF NOT EXISTS memory (
-        id TEXT PRIMARY KEY,
-        repo_path TEXT NOT NULL,
-        scope TEXT NOT NULL,
-        key TEXT NOT NULL,
-        content TEXT NOT NULL,
-        tags_json TEXT NOT NULL,
-        author_driver TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-
-      CREATE INDEX IF NOT EXISTS idx_memory_repo ON memory(repo_path, updated_at DESC);
-
-      CREATE TABLE IF NOT EXISTS driver_cooldowns (
-        driver_id TEXT PRIMARY KEY,
-        reason TEXT NOT NULL,
-        until_ts INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS escalations (
-        id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-        question TEXT NOT NULL,
-        reason TEXT NOT NULL,
-        options_json TEXT,
-        status TEXT NOT NULL,
-        answer TEXT,
-        created_at INTEGER NOT NULL,
-        resolved_at INTEGER
-      );
-
-      CREATE TABLE IF NOT EXISTS consultations (
-        id TEXT PRIMARY KEY,
-        task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
-        driver_id TEXT NOT NULL,
-        question TEXT NOT NULL,
-        answer TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS brain_messages (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        id TEXT UNIQUE NOT NULL,
-        role TEXT NOT NULL,
-        content TEXT NOT NULL,
-        tool_calls_json TEXT,
-        created_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS brain_meta (
-        key TEXT PRIMARY KEY,
-        value_json TEXT NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-
-      CREATE TABLE IF NOT EXISTS triggers (
-        id TEXT PRIMARY KEY,
-        name TEXT NOT NULL,
-        kind TEXT NOT NULL,
-        enabled INTEGER NOT NULL,
-        interval_sec INTEGER NOT NULL,
-        command TEXT,
-        prompt TEXT,
-        last_run_at INTEGER,
-        last_status TEXT,
-        last_output TEXT,
-        created_at INTEGER NOT NULL
-      );
-    `);
-
-    // Safe forward-compatible migrations for existing .kovra/kovra.db files
-    this.ensureColumn("tasks", "workspace_mode", "TEXT");
-    this.ensureColumn("tasks", "workspace_port", "INTEGER");
-    this.ensureColumn("tasks", "detached_head", "INTEGER");
-    this.ensureColumn("tasks", "parent_task_id", "TEXT");
-    this.ensureColumn("tasks", "dag_key", "TEXT");
-    this.ensureColumn("tasks", "depends_on_json", "TEXT NOT NULL DEFAULT '[]'");
-    this.ensureColumn("tasks", "preferred_driver_id", "TEXT");
-    this.ensureColumn("tasks", "preferred_role", "TEXT");
-    this.ensureColumn("tasks", "max_parallel", "INTEGER");
-    this.ensureColumn("tasks", "integrated_at", "INTEGER");
-    this.ensureColumn("tasks", "integration_commit", "TEXT");
-    this.ensureColumn("runs", "base_checkpoint_ref", "TEXT");
-    this.ensureColumn("runs", "checkpoint_ref", "TEXT");
-    this.ensureColumn("runs", "checkpoint_tree_sha", "TEXT");
-    this.ensureColumn("runs", "verified_ok", "INTEGER");
-    this.db.exec("CREATE INDEX IF NOT EXISTS idx_tasks_parent ON tasks(parent_task_id);");
-  }
-
-  private ensureColumn(table: string, column: string, definition: string): void {
-    const cols = this.db
-      .prepare(`PRAGMA table_info(${table})`)
-      .all() as unknown as Array<{ name: string }>;
-    if (!cols.some((c) => c.name === column)) {
-      this.db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
-    }
+    this.recall = new MemoryRecallStore(this.db, {
+      getBrainMeta: (key) => this.getBrainMeta(key),
+      setBrainMeta: (key, value) => this.setBrainMeta(key, value),
+      getProject: (id) => this.getProject(id),
+      listBrainSessions: (limit) => this.listBrainSessions(limit),
+    });
+    initLedgerSchema(this.db);
+    this.ensureDefaultBrainSession();
+    this.recall.ensureRecallFts();
   }
 
   close(): void {
@@ -387,10 +81,11 @@ export class LedgerStore {
         id, repo_path, worktree_path, branch_name, workspace_mode, workspace_port, detached_head,
         goal, acceptance_criteria_json,
         verify_command, status, active_run_id, active_driver_id,
-        parent_task_id, dag_key, depends_on_json, preferred_driver_id, preferred_role,
+        parent_task_id, dag_key, depends_on_json, origin_session_id, project_id,
+        preferred_driver_id, preferred_role,
         max_parallel, integrated_at, integration_commit,
         routing_policy_json, budget_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     stmt.run(
       task.id,
@@ -409,6 +104,8 @@ export class LedgerStore {
       task.parentTaskId ?? null,
       task.dagKey ?? null,
       JSON.stringify(task.dependsOn ?? []),
+      task.originSessionId ?? null,
+      task.projectId ?? null,
       task.preferredDriverId ?? null,
       task.preferredRole ?? null,
       task.maxParallel ?? null,
@@ -419,7 +116,7 @@ export class LedgerStore {
       task.createdAt,
       task.updatedAt,
     );
-    return {
+    const created: TaskLedger = {
       ...task,
       dependsOn: task.dependsOn ?? [],
       decisions: [],
@@ -429,6 +126,8 @@ export class LedgerStore {
       escalations: [],
       consultations: [],
     };
+    this.recall.syncTask(created.id);
+    return created;
   }
 
   getTask(taskId: string): TaskLedger | undefined {
@@ -590,6 +289,9 @@ export class LedgerStore {
         run.verifiedOk === undefined ? null : run.verifiedOk ? 1 : 0,
         run.id,
       );
+    if (run.summary || run.errorMessage) {
+      this.recall.syncTask(run.taskId);
+    }
   }
 
   addDecision(decision: TaskDecision): void {
@@ -606,6 +308,7 @@ export class LedgerStore {
         decision.summary,
         decision.createdAt,
       );
+    this.recall.syncDecision(decision);
   }
 
   addDeadEnd(deadEnd: DeadEndEntry): void {
@@ -623,6 +326,7 @@ export class LedgerStore {
         deadEnd.reason,
         deadEnd.createdAt,
       );
+    this.recall.syncDeadEnd(deadEnd);
   }
 
   saveHandoff(pack: HandoffPack): void {
@@ -745,56 +449,49 @@ export class LedgerStore {
     }));
   }
 
-  upsertMemory(entry: MemoryEntry): void {
-    this.db
-      .prepare(`
-        INSERT INTO memory (id, repo_path, scope, key, content, tags_json, author_driver, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          content = excluded.content,
-          tags_json = excluded.tags_json,
-          updated_at = excluded.updated_at
-      `)
-      .run(
-        entry.id,
-        entry.repoPath,
-        entry.scope,
-        entry.key,
-        entry.content,
-        JSON.stringify(entry.tags),
-        entry.authorDriver,
-        entry.createdAt,
-        entry.updatedAt,
-      );
+  // === Memory & Unified FTS5 Recall (delegated to MemoryRecallStore) ===
+
+  upsertMemory(entry: MemoryEntry): MemoryEntry {
+    return this.recall.upsertMemory(entry);
   }
 
-  listMemory(repoPath: string, limit = 20): MemoryEntry[] {
-    const query =
-      process.platform === "win32"
-        ? `
-        SELECT * FROM memory
-        WHERE LOWER(repo_path) = LOWER(?) OR scope = 'global'
-        ORDER BY updated_at DESC
-        LIMIT ?
-      `
-        : `
-        SELECT * FROM memory
-        WHERE repo_path = ? OR scope = 'global'
-        ORDER BY updated_at DESC
-        LIMIT ?
-      `;
-    const rows = this.db.prepare(query).all(repoPath, limit) as unknown as MemoryRow[];
-    return rows.map((row) => ({
-      id: row.id,
-      repoPath: row.repo_path,
-      scope: row.scope as MemoryEntry["scope"],
-      key: row.key,
-      content: row.content,
-      tags: JSON.parse(row.tags_json) as string[],
-      authorDriver: row.author_driver,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    }));
+  getMemory(idOrKey: string, repoPath?: string): MemoryEntry | undefined {
+    return this.recall.getMemory(idOrKey, repoPath);
+  }
+
+  updateMemory(
+    id: string,
+    patch: { key?: string; content?: string; scope?: "repo" | "global"; tags?: string[]; pinned?: boolean },
+  ): MemoryEntry | undefined {
+    return this.recall.updateMemory(id, patch);
+  }
+
+  deleteMemory(idOrKey: string, repoPath?: string): boolean {
+    return this.recall.deleteMemory(idOrKey, repoPath);
+  }
+
+  touchMemoryUsage(ids: string[], now = Date.now()): void {
+    this.recall.touchMemoryUsage(ids, now);
+  }
+
+  listMemory(
+    repoPath: string,
+    limit = 20,
+    options: { pinnedOnly?: boolean; includeAllRepos?: boolean } = {},
+  ): MemoryEntry[] {
+    return this.recall.listMemory(repoPath, limit, options);
+  }
+
+  getMemoryStats(repoPath?: string): MemoryStats {
+    return this.recall.getMemoryStats(repoPath);
+  }
+
+  recallMemory(options: RecallSearchOptions): RecallHit[] {
+    return this.recall.recallMemory(options);
+  }
+
+  rebuildRecallFts(): void {
+    this.recall.rebuildRecallFts();
   }
 
   setDriverCooldown(driverId: string, reason: string, cooldownSec: number): DriverCooldown {
@@ -891,31 +588,280 @@ export class LedgerStore {
       );
   }
 
-  appendBrainMessage(msg: BrainMessageRecord): void {
+  // === Projects (Multi-Repo Registry) ===
+
+  ensureProjectForRepoPath(
+    repoPath: string,
+    defaults: { name?: string; defaultWorkspacePolicy?: ProjectWorkspacePolicy; defaultVerifyCommand?: string } = {},
+  ): ProjectRecord {
+    const normalized = resolve(repoPath);
+    const existing = this.getProjectByRepoPath(normalized);
+    if (existing) return existing;
+    const now = Date.now();
+    const record: ProjectRecord = {
+      id: `prj_${randomUUID().slice(0, 8)}`,
+      name: (defaults.name?.trim() || basename(normalized) || normalized).slice(0, 80),
+      repoPath: normalized,
+      defaultWorkspacePolicy: defaults.defaultWorkspacePolicy ?? "auto",
+      defaultVerifyCommand: defaults.defaultVerifyCommand?.trim() || undefined,
+      createdAt: now,
+      updatedAt: now,
+      lastUsedAt: now,
+    };
+    this.upsertProject(record);
+    return record;
+  }
+
+  upsertProject(project: ProjectRecord): ProjectRecord {
+    const normalized = resolve(project.repoPath);
+    const record: ProjectRecord = { ...project, repoPath: normalized };
     this.db
       .prepare(`
-        INSERT INTO brain_messages (id, role, content, tool_calls_json, created_at)
-        VALUES (?, ?, ?, ?, ?)
+        INSERT INTO projects (
+          id, name, repo_path, default_workspace_policy, default_verify_command,
+          created_at, updated_at, last_used_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          name = excluded.name,
+          repo_path = excluded.repo_path,
+          default_workspace_policy = excluded.default_workspace_policy,
+          default_verify_command = excluded.default_verify_command,
+          updated_at = excluded.updated_at,
+          last_used_at = excluded.last_used_at
+      `)
+      .run(
+        record.id,
+        record.name,
+        record.repoPath,
+        record.defaultWorkspacePolicy,
+        record.defaultVerifyCommand ?? null,
+        record.createdAt,
+        record.updatedAt,
+        record.lastUsedAt,
+      );
+    return record;
+  }
+
+  getProject(id: string): ProjectRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM projects WHERE id = ?")
+      .get(id) as ProjectRow | undefined;
+    return row ? this.hydrateProject(row) : undefined;
+  }
+
+  getProjectByRepoPath(repoPath: string): ProjectRecord | undefined {
+    const normalized = resolve(repoPath);
+    const row = this.db
+      .prepare("SELECT * FROM projects WHERE repo_path = ?")
+      .get(normalized) as ProjectRow | undefined;
+    return row ? this.hydrateProject(row) : undefined;
+  }
+
+  listProjects(): ProjectRecord[] {
+    const rows = this.db
+      .prepare("SELECT * FROM projects ORDER BY last_used_at DESC, created_at ASC")
+      .all() as unknown as ProjectRow[];
+    return rows.map((row) => this.hydrateProject(row));
+  }
+
+  updateProject(
+    id: string,
+    patch: { name?: string; defaultWorkspacePolicy?: ProjectWorkspacePolicy; defaultVerifyCommand?: string | null },
+  ): ProjectRecord | undefined {
+    const existing = this.getProject(id);
+    if (!existing) return undefined;
+    const now = Date.now();
+    const updated: ProjectRecord = {
+      ...existing,
+      name: patch.name !== undefined && patch.name.trim() ? patch.name.trim().slice(0, 80) : existing.name,
+      defaultWorkspacePolicy: patch.defaultWorkspacePolicy ?? existing.defaultWorkspacePolicy,
+      defaultVerifyCommand:
+        patch.defaultVerifyCommand === undefined
+          ? existing.defaultVerifyCommand
+          : patch.defaultVerifyCommand?.trim() || undefined,
+      updatedAt: now,
+    };
+    return this.upsertProject(updated);
+  }
+
+  touchProject(id: string): void {
+    this.db.prepare("UPDATE projects SET last_used_at = ? WHERE id = ?").run(Date.now(), id);
+  }
+
+  deleteProject(id: string): void {
+    this.db.prepare("DELETE FROM projects WHERE id = ?").run(id);
+    this.db.prepare("UPDATE brain_sessions SET project_scope_id = NULL WHERE project_scope_id = ?").run(id);
+  }
+
+  private hydrateProject(row: ProjectRow): ProjectRecord {
+    return {
+      id: row.id,
+      name: row.name,
+      repoPath: row.repo_path,
+      defaultWorkspacePolicy: (row.default_workspace_policy as ProjectWorkspacePolicy) || "auto",
+      defaultVerifyCommand: row.default_verify_command ?? undefined,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+      lastUsedAt: row.last_used_at,
+    };
+  }
+
+  // === Brain Sessions (Multi-Conversation Super-Agent) ===
+
+  ensureDefaultBrainSession(): BrainSessionRecord {
+    const existing = this.getBrainSession("default");
+    if (existing) return existing;
+    const now = Date.now();
+    const session: BrainSessionRecord = {
+      id: "default",
+      title: "主控对话",
+      unreadCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db
+      .prepare(`
+        INSERT OR IGNORE INTO brain_sessions (id, title, project_scope_id, unread_count, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `)
+      .run(session.id, session.title, null, 0, session.createdAt, session.updatedAt);
+    return this.getBrainSession("default") ?? session;
+  }
+
+  createBrainSession(input: { id?: string; title?: string; projectScopeId?: string } = {}): BrainSessionRecord {
+    const now = Date.now();
+    const session: BrainSessionRecord = {
+      id: input.id ?? `ses_${randomUUID().slice(0, 8)}`,
+      title: input.title?.trim() || "新对话",
+      projectScopeId: input.projectScopeId || undefined,
+      unreadCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.db
+      .prepare(`
+        INSERT INTO brain_sessions (id, title, project_scope_id, unread_count, created_at, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `)
+      .run(
+        session.id,
+        session.title,
+        session.projectScopeId ?? null,
+        0,
+        session.createdAt,
+        session.updatedAt,
+      );
+    return session;
+  }
+
+  getBrainSession(id: string): BrainSessionRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM brain_sessions WHERE id = ?")
+      .get(id) as BrainSessionRow | undefined;
+    return row ? this.hydrateBrainSession(row) : undefined;
+  }
+
+  listBrainSessions(limit = 50): BrainSessionRecord[] {
+    this.ensureDefaultBrainSession();
+    const rows = this.db
+      .prepare("SELECT * FROM brain_sessions ORDER BY updated_at DESC, created_at DESC LIMIT ?")
+      .all(limit) as unknown as BrainSessionRow[];
+    return rows.map((row) => this.hydrateBrainSession(row));
+  }
+
+  updateBrainSession(
+    id: string,
+    patch: { title?: string; projectScopeId?: string | null; unreadCount?: number; touch?: boolean },
+  ): BrainSessionRecord | undefined {
+    const existing = this.getBrainSession(id);
+    if (!existing) return undefined;
+    const title = patch.title !== undefined && patch.title.trim() ? patch.title.trim().slice(0, 80) : existing.title;
+    const projectScopeId =
+      patch.projectScopeId === undefined
+        ? existing.projectScopeId
+        : patch.projectScopeId || undefined;
+    const unreadCount = patch.unreadCount !== undefined ? Math.max(0, patch.unreadCount) : existing.unreadCount;
+    const updatedAt = patch.touch === false ? existing.updatedAt : Date.now();
+    this.db
+      .prepare(`
+        UPDATE brain_sessions
+        SET title = ?, project_scope_id = ?, unread_count = ?, updated_at = ?
+        WHERE id = ?
+      `)
+      .run(title, projectScopeId ?? null, unreadCount, updatedAt, id);
+    return { ...existing, title, projectScopeId, unreadCount, updatedAt };
+  }
+
+  incrementBrainSessionUnread(id: string): void {
+    this.db
+      .prepare("UPDATE brain_sessions SET unread_count = unread_count + 1, updated_at = ? WHERE id = ?")
+      .run(Date.now(), id);
+  }
+
+  markBrainSessionRead(id: string): void {
+    this.db.prepare("UPDATE brain_sessions SET unread_count = 0 WHERE id = ?").run(id);
+  }
+
+  deleteBrainSession(id: string): void {
+    this.db.prepare("DELETE FROM brain_messages WHERE session_id = ?").run(id);
+    this.recall.deleteBySession(id);
+    this.clearBrainMeta(`rolling_compaction:${id}`);
+    if (id === "default") {
+      this.clearBrainMeta("rolling_compaction");
+      this.updateBrainSession("default", { title: "主控对话", projectScopeId: null, unreadCount: 0 });
+      return;
+    }
+    this.db.prepare("DELETE FROM brain_sessions WHERE id = ?").run(id);
+  }
+
+  private hydrateBrainSession(row: BrainSessionRow): BrainSessionRecord {
+    return {
+      id: row.id,
+      title: row.title,
+      projectScopeId: row.project_scope_id ?? undefined,
+      unreadCount: row.unread_count ?? 0,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  appendBrainMessage(msg: BrainMessageRecord): void {
+    const sessionId = msg.sessionId || "default";
+    let session = this.getBrainSession(sessionId);
+    if (!session) {
+      session = sessionId === "default" ? this.ensureDefaultBrainSession() : this.createBrainSession({ id: sessionId });
+    }
+    const inserted = this.db
+      .prepare(`
+        INSERT INTO brain_messages (id, session_id, role, content, tool_calls_json, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
       `)
       .run(
         msg.id,
+        sessionId,
         msg.role,
         msg.content,
         msg.toolCalls ? JSON.stringify(msg.toolCalls) : null,
         msg.createdAt,
       );
+    this.db.prepare("UPDATE brain_sessions SET updated_at = ? WHERE id = ?").run(msg.createdAt, sessionId);
+    const seq = Number(inserted.lastInsertRowid);
+    this.recall.syncBrainMessage(msg, session, seq);
   }
 
-  listBrainMessages(limit = 60): BrainMessageRecord[] {
+  listBrainMessages(limit = 60, sessionId = "default"): BrainMessageRecord[] {
     const rows = this.db
       .prepare(`
         SELECT * FROM (
-          SELECT * FROM brain_messages ORDER BY seq DESC LIMIT ?
+          SELECT * FROM brain_messages
+          WHERE session_id = ?
+          ORDER BY seq DESC LIMIT ?
         ) ORDER BY seq ASC
       `)
-      .all(limit) as unknown as BrainMessageRow[];
+      .all(sessionId, limit) as unknown as BrainMessageRow[];
     return rows.map((row) => ({
       id: row.id,
+      sessionId: row.session_id ?? "default",
       role: row.role as BrainMessageRecord["role"],
       content: row.content,
       toolCalls: row.tool_calls_json ? (JSON.parse(row.tool_calls_json) as unknown[]) : undefined,
@@ -923,18 +869,23 @@ export class LedgerStore {
     }));
   }
 
-  listBrainMessagesAfterSeq(afterSeq: number, limit = 200): Array<BrainMessageRecord & { seq: number }> {
+  listBrainMessagesAfterSeq(
+    afterSeq: number,
+    limit = 200,
+    sessionId = "default",
+  ): Array<BrainMessageRecord & { seq: number }> {
     const rows = this.db
       .prepare(`
         SELECT * FROM brain_messages
-        WHERE seq > ?
+        WHERE session_id = ? AND seq > ?
         ORDER BY seq ASC
         LIMIT ?
       `)
-      .all(afterSeq, limit) as unknown as BrainMessageRow[];
+      .all(sessionId, afterSeq, limit) as unknown as BrainMessageRow[];
     return rows.map((row) => ({
       seq: row.seq,
       id: row.id,
+      sessionId: row.session_id ?? "default",
       role: row.role as BrainMessageRecord["role"],
       content: row.content,
       toolCalls: row.tool_calls_json ? (JSON.parse(row.tool_calls_json) as unknown[]) : undefined,
@@ -974,9 +925,60 @@ export class LedgerStore {
     }
   }
 
-  clearBrainMessages(): void {
+  clearBrainMessages(sessionId?: string): void {
+    if (sessionId) {
+      this.db.prepare("DELETE FROM brain_messages WHERE session_id = ?").run(sessionId);
+      this.recall.deleteBySession(sessionId);
+      this.clearBrainMeta(`rolling_compaction:${sessionId}`);
+      if (sessionId === "default") this.clearBrainMeta("rolling_compaction");
+      this.markBrainSessionRead(sessionId);
+      return;
+    }
     this.db.prepare("DELETE FROM brain_messages").run();
+    this.recall.clearConversations();
     this.clearBrainMeta("rolling_compaction");
+    this.db.prepare("DELETE FROM brain_meta WHERE key LIKE 'rolling_compaction:%'").run();
+    this.db.prepare("UPDATE brain_sessions SET unread_count = 0").run();
+  }
+
+  getSessionExcerpt(
+    sessionId: string,
+    aroundSeq?: number,
+    radius = 4,
+  ): { session?: BrainSessionRecord; messages: Array<BrainMessageRecord & { seq: number }> } {
+    const session = this.getBrainSession(sessionId);
+    const boundedRadius = Math.max(1, Math.min(12, Math.floor(radius)));
+    if (!session) return { session: undefined, messages: [] };
+    const rows =
+      typeof aroundSeq === "number" && Number.isFinite(aroundSeq)
+        ? (this.db
+            .prepare(`
+              SELECT * FROM brain_messages
+              WHERE session_id = ? AND seq BETWEEN ? AND ?
+              ORDER BY seq ASC
+            `)
+            .all(sessionId, aroundSeq - boundedRadius, aroundSeq + boundedRadius) as unknown as BrainMessageRow[])
+        : (this.db
+            .prepare(`
+              SELECT * FROM (
+                SELECT * FROM brain_messages
+                WHERE session_id = ?
+                ORDER BY seq DESC LIMIT ?
+              ) ORDER BY seq ASC
+            `)
+            .all(sessionId, boundedRadius * 2 + 1) as unknown as BrainMessageRow[]);
+    return {
+      session,
+      messages: rows.map((row) => ({
+        seq: row.seq,
+        id: row.id,
+        sessionId: row.session_id ?? "default",
+        role: row.role as BrainMessageRecord["role"],
+        content: row.content,
+        toolCalls: row.tool_calls_json ? (JSON.parse(row.tool_calls_json) as unknown[]) : undefined,
+        createdAt: row.created_at,
+      })),
+    };
   }
 
   upsertTrigger(trigger: TriggerRecord): void {
@@ -1177,6 +1179,8 @@ export class LedgerStore {
       parentTaskId: row.parent_task_id ?? undefined,
       dagKey: row.dag_key ?? undefined,
       dependsOn: row.depends_on_json ? (JSON.parse(row.depends_on_json) as string[]) : [],
+      originSessionId: row.origin_session_id ?? undefined,
+      projectId: row.project_id ?? undefined,
       preferredDriverId: row.preferred_driver_id ?? undefined,
       preferredRole: (row.preferred_role ?? undefined) as TaskLedger["preferredRole"],
       maxParallel: row.max_parallel ?? undefined,

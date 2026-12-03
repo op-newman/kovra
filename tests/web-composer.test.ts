@@ -276,3 +276,35 @@ test("cancel-all reports the request without asserting that every worker has exi
   assert.match(h.toasts.at(-1)!.message, /停止请求.*等待执行退出/);
   assert.doesNotMatch(h.toasts.at(-1)!.message, /已急停|已停止/);
 });
+
+test("brain composer renders project scope selector instead of manual worktree modes", () => {
+  const h = createUi();
+  h.ui.state.view = "brain";
+  h.ui.state.projects = [
+    { id: "prj_a", name: "alpha", repoPath: "/tmp/alpha", defaultWorkspacePolicy: "auto" },
+    { id: "prj_b", name: "beta", repoPath: "/tmp/beta", defaultWorkspacePolicy: "local-inplace" },
+  ];
+  h.ui.state.projectsById = { prj_a: h.ui.state.projects[0], prj_b: h.ui.state.projects[1] };
+  h.ui.state.sessions = [{ id: "default", title: "主控对话", projectScopeId: "prj_b", unreadCount: 0 }];
+  h.ui.state.activeSessionId = "default";
+  h.ui.renderComposer();
+  assert.match(h.ui.els.composerControls.innerHTML, /焦点：自由对话/);
+  assert.match(h.ui.els.composerControls.innerHTML, /@beta/);
+  assert.doesNotMatch(h.ui.els.composerControls.innerHTML, /优先 Detached 隔离/);
+});
+
+test("switching brain conversations while sending preserves the other conversation's draft", async () => {
+  const h = createUi();
+  const gate = deferred<unknown>();
+  h.setRequest(() => gate.promise);
+  h.ui.state.view = "brain";
+  h.ui.state.activeSessionId = "ses_1";
+  h.input("会话 1 的消息");
+  const pending = h.ui.submitComposer(h.ui.els.composerInput.value);
+  h.ui.state.activeSessionId = "ses_2";
+  h.input("会话 2 的新草稿");
+  gate.resolve({});
+  await pending;
+  assert.equal(JSON.parse(h.calls[0].body!).sessionId, "ses_1");
+  assert.equal(h.ui.els.composerInput.value, "会话 2 的新草稿");
+});

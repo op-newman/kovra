@@ -4,6 +4,10 @@ const { escapeHtml: esc, renderMarkdown } = window.KovraMarkdown;
 const state = {
   repoPath: "",
   brainConfig: null,
+  sessions: [],
+  activeSessionId: "default",
+  projects: [],
+  projectsById: {},
   messages: [],
   drivers: [],
   tasks: [],
@@ -50,6 +54,8 @@ const els = {
   btnExpandSidebar: document.getElementById("btnExpandSidebar"),
   sidebarSearch: document.getElementById("sidebarSearch"),
   sidebarList: document.getElementById("sidebarList"),
+  sessionList: document.getElementById("sessionList"),
+  btnNewSessionInline: document.getElementById("btnNewSessionInline"),
   navSuperBrain: document.getElementById("navSuperBrain"),
   brainNavDot: document.getElementById("brainNavDot"),
   brainNavSub: document.getElementById("brainNavSub"),
@@ -101,6 +107,20 @@ const els = {
   btnConfirmActionModal: document.getElementById("btnConfirmActionModal"),
 
   settingsModal: document.getElementById("settingsModal"),
+  projectSettingsList: document.getElementById("projectSettingsList"),
+  prjAddPath: document.getElementById("prjAddPath"),
+  prjAddName: document.getElementById("prjAddName"),
+  prjAddPolicy: document.getElementById("prjAddPolicy"),
+  prjAddVerify: document.getElementById("prjAddVerify"),
+  prjHint: document.getElementById("prjHint"),
+  memoryStatsText: document.getElementById("memoryStatsText"),
+  memSearchInput: document.getElementById("memSearchInput"),
+  memoryList: document.getElementById("memoryList"),
+  memAddKey: document.getElementById("memAddKey"),
+  memAddScope: document.getElementById("memAddScope"),
+  memAddPinned: document.getElementById("memAddPinned"),
+  memAddContent: document.getElementById("memAddContent"),
+  memHint: document.getElementById("memHint"),
   driverList: document.getElementById("driverList"),
   sseStatusText: document.getElementById("sseStatusText"),
   eventLog: document.getElementById("eventLog"),
@@ -315,17 +335,49 @@ async function api(path, opts = {}) {
   return data;
 }
 
+function getActiveSession() {
+  return (
+    state.sessions.find((s) => s.id === state.activeSessionId) ||
+    state.sessions[0] || { id: state.activeSessionId || "default", title: "主控对话", unreadCount: 0 }
+  );
+}
+
+function getProjectLabelForTask(t) {
+  if (t.projectId && state.projectsById[t.projectId]) {
+    return state.projectsById[t.projectId].name;
+  }
+  const byPath = state.projects.find((p) => p.repoPath && t.repoPath && p.repoPath === t.repoPath);
+  if (byPath) return byPath.name;
+  const parts = String(t.repoPath || state.repoPath || "").split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || "默认项目";
+}
+
+function projectScopeOptionsHtml(selectedId) {
+  return [
+    `<option value="" ${!selectedId ? "selected" : ""}>焦点：自由对话</option>`,
+    ...state.projects.map(
+      (p) => `<option value="${esc(p.id)}" ${selectedId === p.id ? "selected" : ""}>@${esc(p.name)}</option>`,
+    ),
+  ].join("");
+}
+
 // === Data Sync ===
 async function refreshAll(opts = {}) {
   try {
+    const sid = encodeURIComponent(state.activeSessionId || "default");
     const [brainRes, drvRes, taskRes, wsRes] = await Promise.all([
-      api("/brain/state"),
+      api(`/brain/state?sessionId=${sid}`),
       api("/drivers"),
       api("/tasks"),
       api("/workspaces").catch(() => null),
     ]);
     state.repoPath = brainRes.repoPath || "";
     state.brainConfig = brainRes.config;
+    state.sessions = Array.isArray(brainRes.sessions) ? brainRes.sessions : [];
+    if (brainRes.activeSessionId) state.activeSessionId = brainRes.activeSessionId;
+    state.projects = Array.isArray(brainRes.projects) ? brainRes.projects : [];
+    state.projectsById = {};
+    for (const p of state.projects) state.projectsById[p.id] = p;
     state.messages = brainRes.messages || [];
     state.drivers = drvRes.drivers || [];
     state.tasks = taskRes.tasks || [];
@@ -348,6 +400,7 @@ async function refreshAll(opts = {}) {
 
     if (!els.settingsModal.classList.contains("hidden")) {
       renderDriverList();
+      renderProjectSettingsList();
     }
     return true;
   } catch (err) {
@@ -384,6 +437,74 @@ function switchToBrain() {
   renderComposer();
   renderBrainView(true);
 }
+
+window.openBrainSession = async (sessionId) => {
+  if (!sessionId) return;
+  state.activeSessionId = sessionId;
+  state.view = "brain";
+  state.selectedTaskId = null;
+  state.diffPanelOpen = false;
+  els.diffPanel.classList.add("hidden");
+  els.viewBrain.classList.remove("hidden");
+  els.viewThread.classList.add("hidden");
+  els.viewNew.classList.add("hidden");
+  await api(`/brain/sessions/${encodeURIComponent(sessionId)}/read`, { method: "POST", body: "{}" }).catch(() => {});
+  await refreshAll({ scrollToBottom: true });
+  els.composerInput.focus();
+};
+
+window.createNewSession = async (projectScopeId = undefined) => {
+  try {
+    const res = await api("/brain/sessions", {
+      method: "POST",
+      body: JSON.stringify({
+        projectScopeId: projectScopeId || undefined,
+      }),
+    });
+    if (res.session?.id) {
+      await window.openBrainSession(res.session.id);
+    }
+  } catch (err) {
+    showToast(`创建新对话失败：${err.message}`, "err");
+  }
+};
+
+window.deleteBrainSession = async (sessionId) => {
+  const target = state.sessions.find((s) => s.id === sessionId);
+  const ok = await openActionModal({
+    title: sessionId === "default" ? "清空主控对话" : "删除对话",
+    desc:
+      sessionId === "default"
+        ? "清空默认主控对话的消息记录？（所有项目任务与长期记忆不受影响）"
+        : `删除对话「${target?.title || sessionId}」？（该对话派发的项目任务与长期记忆不受影响）`,
+    confirmLabel: sessionId === "default" ? "清空" : "删除",
+  });
+  if (!ok) return;
+  try {
+    await api(`/brain/sessions/${encodeURIComponent(sessionId)}`, { method: "DELETE" });
+    if (state.activeSessionId === sessionId) {
+      state.activeSessionId = "default";
+    }
+    await refreshAll({ scrollToBottom: true });
+  } catch (err) {
+    showToast(`删除对话失败：${err.message}`, "err");
+  }
+};
+
+window.setSessionProjectScope = async (projectId) => {
+  const sid = state.activeSessionId || "default";
+  try {
+    await api(`/brain/sessions/${encodeURIComponent(sid)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ projectScopeId: projectId || null }),
+    });
+    await refreshAll();
+  } catch (err) {
+    showToast(`切换焦点项目失败：${err.message}`, "err");
+  }
+};
+
+window.openProjectManager = () => void openSettings("projects");
 
 function switchToNewThread() {
   state.view = "new";
@@ -451,16 +572,21 @@ function toggleDiffPanel(forceState) {
   }
 }
 
-// === 1. Render Left Inbox Sidebar ===
+// === 1. Render Left Sidebar (Conversations + Project-Grouped Tasks) ===
 function renderSidebar() {
   const parts = state.repoPath.split(/[\\/]/).filter(Boolean);
-  els.repoLabel.textContent = parts[parts.length - 1] || state.repoPath || "kovra";
-  els.repoLabel.title = state.repoPath;
+  const defaultName = parts[parts.length - 1] || state.repoPath || "kovra";
+  els.repoLabel.textContent =
+    state.projects.length > 1 ? `${state.projects.length} 个项目` : state.projects[0]?.name || defaultName;
+  els.repoLabel.title =
+    state.projects.length > 0
+      ? state.projects.map((p) => `${p.name}: ${p.repoPath}`).join("\n")
+      : state.repoPath;
 
   const cfg = state.brainConfig;
   const brainReady = Boolean(cfg && cfg.enabled && cfg.hasApiKey && cfg.model);
   els.brainNavDot.className = `status-dot ${cfg?.thinking ? "dot-run" : brainReady ? "dot-ok" : "dot-warn"}`;
-  els.brainNavSub.textContent = brainReady ? `${cfg.model} · 编排总控` : "点击设置配置大脑模型";
+  els.brainNavSub.textContent = brainReady ? cfg.model : "未配置模型";
   els.navSuperBrain.classList.toggle("active", state.view === "brain");
 
   // Fleet footer summary
@@ -477,14 +603,52 @@ function renderSidebar() {
   const runningCount = state.tasks.filter(isTaskActive).length;
   els.btnStopAll.classList.toggle("hidden", runningCount === 0);
 
-  // Filter top-level threads (DAG children render nested under their parent when expanded)
   const q = state.sidebarSearch.trim().toLowerCase();
+
+  // A. Super-Agent Conversation Sessions
+  const sessions = state.sessions.length > 0
+    ? state.sessions
+    : [{ id: "default", title: "主控对话", unreadCount: 0, updatedAt: Date.now() }];
+  const visibleSessions = q
+    ? sessions.filter((s) => {
+        const prj = s.projectScopeId ? state.projectsById[s.projectScopeId]?.name || "" : "自由";
+        return `${s.title} ${prj}`.toLowerCase().includes(q);
+      })
+    : sessions;
+
+  if (els.sessionList) {
+    els.sessionList.innerHTML = visibleSessions
+      .map((s) => {
+        const isActive = state.view === "brain" && state.activeSessionId === s.id;
+        const scopedPrj = s.projectScopeId ? state.projectsById[s.projectScopeId] : null;
+        const scopeBadge = scopedPrj
+          ? `<span class="scope-chip">@${esc(scopedPrj.name)}</span>`
+          : `<span class="scope-chip scope-chip-global">自由</span>`;
+        const unread =
+          s.unreadCount > 0 && !isActive ? `<span class="unread-badge">${s.unreadCount}</span>` : "";
+        const delBtn =
+          sessions.length > 1 || s.id !== "default"
+            ? `<button type="button" class="session-del-btn" title="删除对话" onclick="event.stopPropagation();window.deleteBrainSession('${esc(s.id)}')">✕</button>`
+            : "";
+        return `<div class="session-item ${isActive ? "active" : ""}" role="button" tabindex="0" onclick="window.openBrainSession('${esc(s.id)}')" title="${esc(s.title)}">
+          <div class="session-item-main">
+            <div class="session-item-title">${esc(s.title)}</div>
+            <div class="session-item-meta">${scopeBadge}<span>${esc(fmtRelTime(s.updatedAt || s.createdAt))}</span></div>
+          </div>
+          <div class="session-item-right">${unread}${delBtn}</div>
+        </div>`;
+      })
+      .join("");
+  }
+
+  // B. Project-Grouped Engineering Tasks
   const topTasks = state.tasks.filter((t) => !(t.parentTaskId && state.tasksById[t.parentTaskId]));
   const matchesFilter = (t) => {
     if (state.sidebarFilter === "active" && !isTaskActive(t) && t.status !== "WAITING_APPROVAL") return false;
     if (state.sidebarFilter === "ready" && t.status !== "READY_FOR_HUMAN") return false;
     if (q) {
-      const hay = `${t.id} ${t.goal} ${t.branchName || ""} ${t.dagKey || ""}`.toLowerCase();
+      const prjName = getProjectLabelForTask(t);
+      const hay = `${t.id} ${t.goal} ${t.branchName || ""} ${t.dagKey || ""} ${prjName}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -503,8 +667,8 @@ function renderSidebar() {
     const subLeft = isChild
       ? statusLabel(t.status)
       : children.length > 0
-        ? `DAG ${integrated}/${children.length} · ${workspaceShortLabel(t)}`
-        : workspaceShortLabel(t);
+        ? `DAG ${integrated}/${children.length} · ${statusLabel(t.status)}`
+        : `${statusLabel(t.status)} · ${workspaceShortLabel(t)}`;
 
     const showChildren =
       !isChild &&
@@ -525,11 +689,34 @@ function renderSidebar() {
   };
 
   const partsHtml = [];
+  partsHtml.push(`<div class="sidebar-group-label">
+    <span>项目任务</span>
+    <button type="button" class="btn-subtle" style="padding:0 4px;font-size:10.5px" onclick="window.openProjectManager()" title="管理本地项目与隔离策略">⚙ 项目</button>
+  </div>`);
+
   if (activeThreads.length > 0) {
-    partsHtml.push(`<div class="sidebar-group-label"><span>活跃与待验收</span><span>${activeThreads.length}</span></div>`);
-    partsHtml.push(activeThreads.map((t) => renderThreadRow(t, false)).join(""));
+    const groups = new Map();
+    for (const t of activeThreads) {
+      const prjName = getProjectLabelForTask(t);
+      if (!groups.has(prjName)) groups.set(prjName, []);
+      groups.get(prjName).push(t);
+    }
+    const showGroupHeader = state.projects.length > 1 || groups.size > 1;
+    for (const [prjName, list] of groups.entries()) {
+      if (showGroupHeader) {
+        partsHtml.push(`<div class="project-group">
+          <div class="project-group-head">
+            <span class="project-group-name">📁 ${esc(prjName)}</span>
+            <span class="project-group-count">${list.length}</span>
+          </div>
+          ${list.map((t) => renderThreadRow(t, false)).join("")}
+        </div>`);
+      } else {
+        partsHtml.push(list.map((t) => renderThreadRow(t, false)).join(""));
+      }
+    }
   } else if (archivedThreads.length === 0) {
-    partsHtml.push(`<div class="empty-hint" style="padding:20px 8px">没有匹配的工作区线程。<br/>点上方 <strong>＋</strong> 新建，或直接在 Super Brain 派单。</div>`);
+    partsHtml.push(`<div class="empty-hint" style="padding:16px 8px">暂无进行中的工程任务。<br/>在上方与 <strong>Super-Agent</strong> 对话，需要改代码时会自动立项。</div>`);
   }
 
   if (archivedThreads.length > 0) {
@@ -545,18 +732,23 @@ function renderSidebar() {
 // === 2. Render Center Stage Header & Attention Strip ===
 function renderStageHeader() {
   if (state.view === "brain") {
-    els.stageTitle.textContent = "Super Brain 总控台";
+    const session = getActiveSession();
+    els.stageTitle.textContent = session.title || "Super-Agent 主控";
     const runningCount = state.tasks.filter(isTaskActive).length;
     const readyCount = state.tasks.filter((t) => t.status === "READY_FOR_HUMAN" && !t.parentTaskId).length;
     const badges = [];
+    if (session.projectScopeId && state.projectsById[session.projectScopeId]) {
+      badges.push(`<span class="scope-chip">@${esc(state.projectsById[session.projectScopeId].name)}</span>`);
+    } else {
+      badges.push(`<span class="scope-chip scope-chip-global">自由对话</span>`);
+    }
     if (runningCount > 0) badges.push(`<span class="status-tag tag-info">${runningCount} 运行中</span>`);
     if (readyCount > 0) badges.push(`<span class="status-tag tag-ok">${readyCount} 待验收</span>`);
-    const cfg = state.workspacesData?.projectConfig;
-    if (cfg && (cfg.hasConfigFile || cfg.hasWorktreeInclude)) {
-      badges.push(`<span class="ws-pill ws-isolated" title="已检测到 .kovra/workspace.json 或 .worktreeinclude">环境自动引导✓</span>`);
-    }
     els.stageBadges.innerHTML = badges.join("");
-    els.stageActions.innerHTML = `<button type="button" class="btn-xs" onclick="window.openNewThreadView()">＋ 新建工作区</button>`;
+    els.stageActions.innerHTML = `
+      <button type="button" class="btn-xs" onclick="window.createNewSession()">＋ 新对话</button>
+      <button type="button" class="btn-xs" onclick="window.openProjectManager()">📁 项目 (${state.projects.length || 1})</button>
+    `;
     return;
   }
 
@@ -726,14 +918,18 @@ function renderBrainView(forceScroll) {
     els.stageScroll.scrollHeight - els.stageScroll.scrollTop - els.stageScroll.clientHeight < 120;
 
   if (state.messages.length === 0) {
+    const session = getActiveSession();
+    const scopedPrj = session.projectScopeId ? state.projectsById[session.projectScopeId] : null;
+    const scopeDesc = scopedPrj
+      ? `当前已聚焦项目 <strong>@${esc(scopedPrj.name)}</strong>；直接说想法或需求，普通问题直接答，需要动手改代码时会自动立项并托管隔离环境。`
+      : `直接和 <strong>Super-Agent</strong> 自然对话——闲聊、架构讨论和查进展都不会建工作区；只有真正的开发任务才自动立项并按项目归档。`;
     els.viewBrain.innerHTML = `<div class="welcome-box">
       <div class="hero-mark">✦</div>
       <h1>今天想让 Kovra 推进什么？</h1>
-      <p>左侧是你的所有并行工作区线程；在这里对 <strong>Super Brain</strong> 说话，它会自动按需选择「Local 只读」「Local 就地」或「隔离 Worktree / 并行 DAG」调度 Codex、Claude Code 与 DeepSeek 协同交付。</p>
+      <p>${scopeDesc}</p>
       <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:6px">
-        <button type="button" class="ghost-btn" onclick="window.sendQuickPrompt('汇报当前仓库里有哪些待验收工作区、可用引擎和状态。')">查看当前状态</button>
-        <button type="button" class="ghost-btn" onclick="window.sendQuickPrompt('帮我用 Local 只读模式诊断当前仓库架构与最值得优化的 3 个点。')">项目只读诊断</button>
-        <button type="button" class="ghost-btn" onclick="window.openNewThreadView()">＋ 直接新建工作区</button>
+        <button type="button" class="ghost-btn" onclick="window.sendQuickPrompt('汇报当前有哪些待验收任务、已注册项目和可用引擎状态。')">查看全局状态</button>
+        <button type="button" class="ghost-btn" onclick="window.sendQuickPrompt('帮我快速诊断当前仓库的架构与最值得优化的 3 个点（只读分析，不改文件）。')">项目只读诊断</button>
       </div>
     </div>`;
     return;
@@ -1410,17 +1606,22 @@ function renderComposer() {
   els.thinkingBar.classList.toggle("hidden", !(state.view === "brain" && cfg?.thinking));
 
   if (state.view === "brain") {
-    els.composerInput.placeholder = "告诉 Super Brain 你想推进什么…（Enter 发送，Shift+Enter 换行）";
+    const session = getActiveSession();
+    const scopedPrj = session.projectScopeId ? state.projectsById[session.projectScopeId] : null;
+    els.composerInput.placeholder = scopedPrj
+      ? `在 @${scopedPrj.name} 下告诉 Super-Agent 你想推进什么…（Enter 发送，Shift+Enter 换行）`
+      : "跟 Super-Agent 聊聊想法，或直接下达开发任务…（Enter 发送，Shift+Enter 换行）";
     els.btnSend.textContent = "发送";
     els.btnResetBrain.classList.remove("hidden");
+    const policyHint =
+      scopedPrj?.defaultWorkspacePolicy === "local-inplace"
+        ? "单任务优先就地（带快照）"
+        : "工作区自动托管";
     els.composerControls.innerHTML = `
-      <select class="ctrl-select" onchange="window.setBrainModePref(this.value)" title="给大脑的工作区隔离偏好">
-        <option value="auto" ${state.brainModePref === "auto" ? "selected" : ""}>工作区：智能按需（推荐）</option>
-        <option value="local-readonly" ${state.brainModePref === "local-readonly" ? "selected" : ""}>👁 优先 Local 只读</option>
-        <option value="local-inplace" ${state.brainModePref === "local-inplace" ? "selected" : ""}>⚡ 优先 Local 就地修改</option>
-        <option value="isolated-detached" ${state.brainModePref === "isolated-detached" ? "selected" : ""}>🌿 优先 Detached 隔离</option>
-        <option value="isolated" ${state.brainModePref === "isolated" ? "selected" : ""}>⎇ 优先独立分支 Worktree</option>
+      <select class="ctrl-select" onchange="window.setSessionProjectScope(this.value)" title="为当前对话指定默认项目焦点，或保持自由对话">
+        ${projectScopeOptionsHtml(session.projectScopeId || "")}
       </select>
+      <span class="scope-hint-pill">${esc(policyHint)}</span>
     `;
     return;
   }
@@ -1501,6 +1702,7 @@ window.toggleDiff = () => toggleDiffPanel();
 
 // === Composer Submit ===
 function composerContext() {
+  if (state.view === "brain") return `brain:${state.activeSessionId || "default"}`;
   return `${state.view}:${state.view === "thread" ? state.selectedTaskId : ""}:${state.view === "thread" ? state.threadAction : ""}`;
 }
 
@@ -1547,12 +1749,12 @@ async function submitComposer(rawText) {
   try {
     if (view === "brain") {
       els.thinkingBar.classList.remove("hidden");
-      els.thinkingText.textContent = "Super Brain 思考中...";
-      const prefHint =
-        state.brainModePref === "auto"
-          ? ""
-          : `\n\n[UI Workspace Preference: ${state.brainModePref}]`;
-      await api("/brain/chat", { method: "POST", body: JSON.stringify({ message: `${text}${prefHint}` }) });
+      els.thinkingText.textContent = "Super-Agent 思考中...";
+      const payload = {
+        message: text,
+        sessionId: state.activeSessionId || "default",
+      };
+      await api("/brain/chat", { method: "POST", body: JSON.stringify(payload) });
       accept();
       await refreshAfterSubmission({ scrollToBottom: sameContext() });
       return;
@@ -1883,26 +2085,209 @@ function renderDriverList() {
     .join("");
 }
 
-async function openSettings(tab = "fleet") {
+function renderProjectSettingsList() {
+  if (!els.projectSettingsList) return;
+  if (state.projects.length === 0) {
+    els.projectSettingsList.innerHTML = `<div class="muted">暂无已注册项目。</div>`;
+    return;
+  }
+  els.projectSettingsList.innerHTML = state.projects
+    .map((p) => {
+      const isPrimary = p.repoPath === state.repoPath;
+      const taskCount = state.tasks.filter((t) => !t.parentTaskId && (t.projectId === p.id || t.repoPath === p.repoPath)).length;
+      return `<div class="project-row">
+        <div class="project-row-main">
+          <div style="display:flex;align-items:center;gap:6px">
+            <strong>📁 ${esc(p.name)}</strong>
+            ${isPrimary ? `<span class="ws-pill ws-isolated">默认仓库</span>` : ""}
+            <span class="muted">${taskCount} 个任务</span>
+          </div>
+          <div class="project-row-path">${esc(p.repoPath)}</div>
+          ${p.defaultVerifyCommand ? `<div class="muted">默认验收：<code>${esc(p.defaultVerifyCommand)}</code></div>` : ""}
+        </div>
+        <div class="project-row-controls">
+          <select class="mini-select" onchange="window.updateProjectPolicy('${esc(p.id)}',this.value)" title="默认工作区策略">
+            <option value="auto" ${p.defaultWorkspacePolicy === "auto" ? "selected" : ""}>自动沙箱</option>
+            <option value="isolated" ${p.defaultWorkspacePolicy === "isolated" ? "selected" : ""}>始终隔离</option>
+            <option value="local-inplace" ${p.defaultWorkspacePolicy === "local-inplace" ? "selected" : ""}>优先就地</option>
+          </select>
+          ${!isPrimary ? `<button type="button" class="btn-xs btn-danger" onclick="window.deleteProject('${esc(p.id)}')">移除</button>` : ""}
+        </div>
+      </div>`;
+    })
+    .join("");
+}
+
+window.updateProjectPolicy = async (projectId, policy) => {
+  try {
+    await api(`/projects/${encodeURIComponent(projectId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ defaultWorkspacePolicy: policy }),
+    });
+    showToast("项目工作区策略已更新", "ok");
+    await refreshAll();
+  } catch (err) {
+    showToast(`更新失败：${err.message}`, "err");
+  }
+};
+
+window.deleteProject = async (projectId) => {
+  const ok = await openActionModal({
+    title: "移除项目",
+    desc: "仅从 Kovra 注册表中移除，不会删除磁盘文件或任务历史。",
+    confirmLabel: "移除",
+  });
+  if (!ok) return;
+  try {
+    await api(`/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+    showToast("已移除项目", "ok");
+    await refreshAll();
+  } catch (err) {
+    showToast(`移除失败：${err.message}`, "err");
+  }
+};
+
+async function openSettings(tab = "projects") {
   els.settingsModal.classList.remove("hidden");
   switchSettingsTab(tab);
+  renderProjectSettingsList();
   renderDriverList();
   const cfg = state.brainConfig || {};
   els.cfgBaseUrl.value = cfg.baseUrl || "";
   els.cfgApiKey.value = "";
   els.cfgModel.value = cfg.model || "";
   els.cfgHint.textContent = cfg.hasApiKey ? "已保存 API Key（留空保留原值）。" : "尚未设置 API Key。";
-  await refreshAutonomySettings();
+  await Promise.all([refreshAutonomySettings(), refreshMemorySettings()]);
 }
 
 function switchSettingsTab(tab) {
   document.querySelectorAll("[data-settings-tab]").forEach((b) => {
     b.classList.toggle("active", b.getAttribute("data-settings-tab") === tab);
   });
-  ["fleet", "brain", "autonomy"].forEach((name) => {
+  ["projects", "memory", "fleet", "brain", "autonomy"].forEach((name) => {
     document.getElementById(`settings-${name}`)?.classList.toggle("hidden", name !== tab);
   });
+  if (tab === "memory") void refreshMemorySettings();
 }
+
+function renderMemoryStats(stats) {
+  if (!els.memoryStatsText || !stats) return;
+  els.memoryStatsText.textContent =
+    `置顶 ${stats.pinnedMemories} · 记忆 ${stats.totalMemories} · 决策 ${stats.decisions} · 避坑 ${stats.deadEnds} · 任务 ${stats.tasks}`;
+}
+
+async function refreshMemorySettings(queryOverride) {
+  if (!els.memoryList) return;
+  const q = (queryOverride !== undefined ? queryOverride : els.memSearchInput?.value || "").trim();
+  const activeSession = getActiveSession();
+  const scopedProject = activeSession?.projectScopeId
+    ? state.projects.find((p) => p.id === activeSession.projectScopeId)
+    : undefined;
+  const repoParam = scopedProject?.repoPath || state.repoPath || "";
+
+  try {
+    if (q) {
+      const res = await api(
+        `/memory/recall?q=${encodeURIComponent(q)}&repoPath=${encodeURIComponent(repoParam)}&limit=16`,
+      );
+      renderMemoryStats(res.stats);
+      const hits = res.hits || [];
+      const typeLabels = {
+        memory: "记忆",
+        decision: "决策",
+        dead_end: "避坑",
+        task: "任务",
+        conversation: "对话",
+      };
+      els.memoryList.innerHTML =
+        hits.length === 0
+          ? `<div class="muted">未检索到与「${esc(q)}」相关的历史记录。</div>`
+          : hits
+              .map((h) => {
+                const actionBtn = h.taskId
+                  ? `<button type="button" class="btn-xs" onclick="window.openMemoryTask('${esc(h.taskId)}')">打开任务</button>`
+                  : h.sessionId
+                    ? `<button type="button" class="btn-xs" onclick="window.openMemorySession('${esc(h.sessionId)}')">打开会话</button>`
+                    : "";
+                return `<div class="memory-row">
+                  <div class="memory-row-main">
+                    <div class="memory-row-head">
+                      <span class="ws-pill ws-readonly">${esc(typeLabels[h.sourceType] || h.sourceType)}</span>
+                      <strong>${esc(h.title)}</strong>
+                      ${h.pinned ? `<span class="ws-pill ws-isolated">📌 置顶</span>` : ""}
+                      <span class="muted">${fmtTime(h.updatedAt)}</span>
+                    </div>
+                    <div class="memory-row-body">${esc(h.snippet)}</div>
+                  </div>
+                  <div class="memory-row-actions">${actionBtn}</div>
+                </div>`;
+              })
+              .join("");
+      return;
+    }
+
+    const res = await api(`/memory?repoPath=${encodeURIComponent(repoParam)}&all=1&limit=80`);
+    renderMemoryStats(res.stats);
+    const entries = res.entries || [];
+    els.memoryList.innerHTML =
+      entries.length === 0
+        ? `<div class="muted">暂无显式记忆。可在下方手动添加，或在上方搜索历史任务决策/避坑记录。</div>`
+        : entries
+            .map(
+              (m) => `<div class="memory-row">
+                <div class="memory-row-main">
+                  <div class="memory-row-head">
+                    <span class="ws-pill ${m.pinned ? "ws-isolated" : "ws-readonly"}">${m.scope === "global" ? "全局" : "项目"}</span>
+                    <strong>${esc(m.key)}</strong>
+                    ${m.pinned ? `<span class="ws-pill ws-isolated">📌 常驻</span>` : ""}
+                    <span class="muted">召回 ${m.usageCount || 0} 次</span>
+                  </div>
+                  <div class="memory-row-body">${esc(m.content)}</div>
+                </div>
+                <div class="memory-row-actions">
+                  <button type="button" class="btn-xs" onclick="window.toggleMemoryPin('${esc(m.id)}',${!m.pinned})">${m.pinned ? "取消置顶" : "置顶"}</button>
+                  <button type="button" class="btn-xs btn-danger" onclick="window.deleteMemoryEntry('${esc(m.id)}')">删</button>
+                </div>
+              </div>`,
+            )
+            .join("");
+  } catch (err) {
+    els.memoryList.innerHTML = `<div class="muted">加载记忆失败：${esc(err.message)}</div>`;
+  }
+}
+
+window.toggleMemoryPin = async (id, pinned) => {
+  try {
+    await api(`/memory/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ pinned }),
+    });
+    showToast(pinned ? "已置顶为常驻记忆" : "已取消置顶（转为按需召回）", "ok");
+    await refreshMemorySettings();
+  } catch (err) {
+    showToast(`操作失败：${err.message}`, "err");
+  }
+};
+
+window.deleteMemoryEntry = async (id) => {
+  try {
+    await api(`/memory/${encodeURIComponent(id)}`, { method: "DELETE" });
+    showToast("记忆已删除", "ok");
+    await refreshMemorySettings();
+  } catch (err) {
+    showToast(`删除失败：${err.message}`, "err");
+  }
+};
+
+window.openMemoryTask = async (taskId) => {
+  els.settingsModal.classList.add("hidden");
+  await window.openThread(taskId);
+};
+
+window.openMemorySession = async (sessionId) => {
+  els.settingsModal.classList.add("hidden");
+  await window.selectBrainSession(sessionId);
+};
 
 async function refreshAutonomySettings() {
   const [{ triggers }, { config }] = await Promise.all([api("/triggers"), api("/notifications/config")]);
@@ -1973,7 +2358,8 @@ els.composerForm.addEventListener("submit", (e) => {
 });
 
 els.navSuperBrain.addEventListener("click", switchToBrain);
-els.btnNewThread.addEventListener("click", switchToNewThread);
+els.btnNewThread.addEventListener("click", () => void window.createNewSession());
+els.btnNewSessionInline?.addEventListener("click", () => void window.createNewSession());
 els.btnCollapseSidebar.addEventListener("click", toggleSidebar);
 els.btnExpandSidebar.addEventListener("click", toggleSidebar);
 els.btnCloseDiff.addEventListener("click", () => toggleDiffPanel(false));
@@ -2025,14 +2411,43 @@ els.viewBrain.addEventListener("click", (e) => {
 });
 
 els.btnResetBrain.addEventListener("click", async () => {
+  const session = getActiveSession();
   const ok = await openActionModal({
-    title: "开启新对话",
-    desc: "清空当前 Super Brain 聊天记录？（左侧所有工作区线程与长期记忆不受影响）",
-    confirmLabel: "开启新对话",
+    title: "清空当前对话",
+    desc: `清空对话「${session.title}」的聊天记录？（所有项目任务与长期记忆不受影响）`,
+    confirmLabel: "清空对话",
   });
   if (!ok) return;
-  await api("/brain/reset", { method: "POST" });
+  await api("/brain/reset", {
+    method: "POST",
+    body: JSON.stringify({ sessionId: state.activeSessionId || "default" }),
+  });
   await refreshAll({ scrollToBottom: true });
+});
+
+document.getElementById("btnAddProject")?.addEventListener("click", async () => {
+  const repoPath = els.prjAddPath?.value.trim() || "";
+  if (!repoPath) return;
+  if (els.prjHint) els.prjHint.textContent = "正在验证并添加项目...";
+  try {
+    await api("/projects", {
+      method: "POST",
+      body: JSON.stringify({
+        repoPath,
+        name: els.prjAddName?.value.trim() || undefined,
+        defaultWorkspacePolicy: els.prjAddPolicy?.value || "auto",
+        defaultVerifyCommand: els.prjAddVerify?.value.trim() || undefined,
+      }),
+    });
+    if (els.prjAddPath) els.prjAddPath.value = "";
+    if (els.prjAddName) els.prjAddName.value = "";
+    if (els.prjAddVerify) els.prjAddVerify.value = "";
+    if (els.prjHint) els.prjHint.textContent = "项目已添加。";
+    showToast("本地项目已注册", "ok");
+    await refreshAll();
+  } catch (err) {
+    if (els.prjHint) els.prjHint.textContent = `添加失败：${err.message}`;
+  }
 });
 
 els.btnStopAll.addEventListener("click", () => void stopAllTasks());
@@ -2045,6 +2460,49 @@ document.querySelectorAll("[data-settings-tab]").forEach((btn) => {
 });
 document.getElementById("btnClearEvents").addEventListener("click", () => {
   els.eventLog.textContent = "";
+});
+
+document.getElementById("btnSearchMemory")?.addEventListener("click", () => {
+  void refreshMemorySettings();
+});
+document.getElementById("btnClearMemorySearch")?.addEventListener("click", () => {
+  if (els.memSearchInput) els.memSearchInput.value = "";
+  void refreshMemorySettings("");
+});
+els.memSearchInput?.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    void refreshMemorySettings();
+  }
+});
+document.getElementById("btnAddMemory")?.addEventListener("click", async () => {
+  const key = els.memAddKey?.value.trim() || "";
+  const content = els.memAddContent?.value.trim() || "";
+  if (!key || !content) return;
+  const activeSession = getActiveSession();
+  const scopedProject = activeSession?.projectScopeId
+    ? state.projects.find((p) => p.id === activeSession.projectScopeId)
+    : undefined;
+  try {
+    await api("/memory", {
+      method: "POST",
+      body: JSON.stringify({
+        key,
+        content,
+        scope: els.memAddScope?.value === "global" ? "global" : "repo",
+        pinned: Boolean(els.memAddPinned?.checked),
+        repoPath: scopedProject?.repoPath || state.repoPath || undefined,
+      }),
+    });
+    if (els.memAddKey) els.memAddKey.value = "";
+    if (els.memAddContent) els.memAddContent.value = "";
+    if (els.memAddPinned) els.memAddPinned.checked = false;
+    if (els.memHint) els.memHint.textContent = "记忆已保存并写入 FTS5 索引。";
+    showToast("记忆已保存", "ok");
+    await refreshMemorySettings("");
+  } catch (err) {
+    if (els.memHint) els.memHint.textContent = `保存失败：${err.message}`;
+  }
 });
 
 document.getElementById("btnFetchModels").addEventListener("click", async () => {
@@ -2168,7 +2626,7 @@ function connectSse() {
   es.onerror = () => { els.sseStatusText.textContent = "重连中"; };
 
   const types = [
-    "brain.status", "brain.message", "brain.tool_call", "brain.error", "brain.compacted",
+    "brain.status", "brain.message", "brain.tool_call", "brain.error", "brain.compacted", "brain.session_updated", "project.updated",
     "task.created", "task.status_changed", "task.failed", "routing.selected", "task.cancelled", "task.recovered", "task.merged",
     "workspace.applied_local", "workspace.branch_created", "workspace.auto_cleaned",
     "dag.created", "dag.node_unblocked", "dag.node_integrated", "dag.merge_conflict",
