@@ -39,17 +39,20 @@ function deferred(): Gate {
   return { promise, resolve };
 }
 
+const WIN_TIMEOUT_SCALE = process.platform === "win32" ? 8 : 1;
+
 async function within<T>(promise: Promise<T>, message: string, ms = 6000): Promise<T> {
+  const effectiveMs = ms * WIN_TIMEOUT_SCALE;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([promise, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(message)), ms);
+      timer = setTimeout(() => reject(new Error(message)), effectiveMs);
     })]);
   } finally { clearTimeout(timer); }
 }
 
 async function until(predicate: () => boolean, message: string): Promise<void> {
-  const deadline = Date.now() + 6000;
+  const deadline = Date.now() + 6000 * WIN_TIMEOUT_SCALE;
   while (!predicate()) {
     if (Date.now() >= deadline) throw new Error(message);
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -76,6 +79,7 @@ function fixture(
 ): Fixture {
   const repoPath = mkdtempSync(join(tmpdir(), "kovra-dag-lifecycle-"));
   git(repoPath, "init", "-b", "main");
+  git(repoPath, "config", "core.autocrlf", "false");
   git(repoPath, "config", "user.name", "DAG lifecycle test");
   git(repoPath, "config", "user.email", "dag-lifecycle@example.invalid");
   writeFileSync(join(repoPath, ".gitignore"), ".kovra/\n");
@@ -145,7 +149,7 @@ function fixture(
       if (task.worktreePath && existsSync(task.worktreePath)) await runtime.workspace.abortMergeInWorktree(task.worktreePath);
     }
     runtime.close();
-    rmSync(repoPath, { recursive: true, force: true });
+    rmSync(repoPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   });
   return f;
 }
@@ -154,7 +158,7 @@ const verificationScript = `import { existsSync } from "node:fs";
 if (!existsSync("fixed.txt")) { console.error("integration invariant missing"); process.exit(1); }
 console.log("integration verified");\n`;
 
-test("DAG final verification remains mandatory when worker autoVerify is disabled", { timeout: 20000 }, async (t) => {
+test("DAG final verification remains mandatory when worker autoVerify is disabled", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = fixture(t, async function* (input) {
     if (input.role !== "fix") writeFileSync(join(input.worktreePath, "part.txt"), "part");
     yield { type: "completed", summary: "Worker reported completion without fixing the invariant." };
@@ -169,7 +173,7 @@ test("DAG final verification remains mandatory when worker autoVerify is disable
   assert.throws(() => execFileSync(process.execPath, ["verify.mjs"], { cwd: result.parentTask.worktreePath, stdio: "pipe" }));
 });
 
-test("dag.completed carries the final passing verification after a real integration repair", { timeout: 20000 }, async (t) => {
+test("dag.completed carries the final passing verification after a real integration repair", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = fixture(t, async function* (input) {
     writeFileSync(join(input.worktreePath, input.role === "fix" ? "fixed.txt" : "part.txt"), "done");
     yield { type: "completed", summary: "Completed the requested change." };
@@ -189,7 +193,7 @@ test("dag.completed carries the final passing verification after a real integrat
 });
 
 for (const action of ["runTask", "dispatch", "handoff", "verify", "alias-run", "alias-verify"] as const) {
-  test(`active DAG rejects external ${action} writes without changing parent or child state`, { timeout: 20000 }, async (t) => {
+  test(`active DAG rejects external ${action} writes without changing parent or child state`, { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
     let entered: Gate;
     let release: Gate;
     const f = fixture(t, async function* (input, task) {
@@ -261,7 +265,7 @@ function resolveBoth(input: WorkerRunInput): void {
   writeFileSync(join(input.worktreePath, "shared.mjs"), 'export const FEATURES=["base","alpha","beta"];\n');
 }
 
-test("scheduler conflict fix remains permitted while external parent work is blocked", { timeout: 20000 }, async (t) => {
+test("scheduler conflict fix remains permitted while external parent work is blocked", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = conflictFixture(t, async function* (input) {
     assertActualConflict(input);
     resolveBoth(input);
@@ -280,7 +284,7 @@ test("scheduler conflict fix remains permitted while external parent work is blo
   assert.doesNotMatch(text, /<<<<<<<|=======|>>>>>>>/);
 });
 
-test("a throwing conflict resolver aborts MERGE_HEAD and escalates once", { timeout: 20000 }, async (t) => {
+test("a throwing conflict resolver aborts MERGE_HEAD and escalates once", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = conflictFixture(t, async function* (input) {
     assertActualConflict(input);
     throw new Error("Injected conflict resolver exception");
@@ -315,7 +319,7 @@ async function expectCancelled(f: Fixture, parentId: string, running: Promise<Da
   assert.equal(f.runtime.orchestrator.getActiveTaskIds().includes(parentId), false);
 }
 
-test("cancelling an active conflict fix cannot resurrect approval or complete the DAG", { timeout: 20000 }, async (t) => {
+test("cancelling an active conflict fix cannot resurrect approval or complete the DAG", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   let entered: Gate;
   let release: Gate;
   const f = conflictFixture(t, async function* (input) {
@@ -335,7 +339,7 @@ test("cancelling an active conflict fix cannot resurrect approval or complete th
   await expectCancelled(f, dag.parentTask.id, running, offset);
 });
 
-test("cancelling the real final verification process does not launch a repair or report success", { timeout: 20000 }, async (t) => {
+test("cancelling the real final verification process does not launch a repair or report success", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = fixture(t, async function* (input) {
     writeFileSync(join(input.worktreePath, "part.txt"), "part");
     yield { type: "completed", summary: "Part done." };
@@ -349,7 +353,7 @@ test("cancelling the real final verification process does not launch a repair or
   assert.equal(f.starts.some((start) => start.key === "PARENT" && start.role === "fix"), false);
 });
 
-test("cancelling final integration repair keeps cancellation instead of using a late completion", { timeout: 20000 }, async (t) => {
+test("cancelling final integration repair keeps cancellation instead of using a late completion", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   let entered: Gate;
   let release: Gate;
   const f = fixture(t, async function* (input) {
@@ -368,7 +372,7 @@ test("cancelling final integration repair keeps cancellation instead of using a 
 });
 
 for (const phase of ["abort-merge", "resolved-source-cleanup"] as const) {
-  test(`cancellation during ${phase} cannot overwrite stop with approval or completion`, { timeout: 20000 }, async (t) => {
+  test(`cancellation during ${phase} cannot overwrite stop with approval or completion`, { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
     let fixFinished = false;
     const f = conflictFixture(t, async function* (input) {
       assertActualConflict(input);
@@ -404,7 +408,7 @@ for (const phase of ["abort-merge", "resolved-source-cleanup"] as const) {
   });
 }
 
-test("parent-only acceptance constraints and child criteria both reach the actual child prompt", { timeout: 20000 }, async (t) => {
+test("parent-only acceptance constraints and child criteria both reach the actual child prompt", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const marker = "PARENT_ONLY_DAG_CONSTRAINT_831A";
   const childMarker = "CHILD_ONLY_ACCEPTANCE_94B";
   const f = fixture(t, async function* (input) {
@@ -422,7 +426,7 @@ test("parent-only acceptance constraints and child criteria both reach the actua
   assert.match(f.starts[0].prompt, new RegExp(childMarker));
 });
 
-test("external rescue dispatch retains the parent constraint and can resume blocked dependents", { timeout: 20000 }, async (t) => {
+test("external rescue dispatch retains the parent constraint and can resume blocked dependents", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const marker = "PARENT_RESCUE_SCOPE_C5D2";
   let repaired = false;
   const f = fixture(t, async function* (input, task) {
@@ -459,7 +463,7 @@ async function post(url: string, path: string, body: Record<string, unknown> = {
   return { status: response.status, body: await response.json() as Record<string, unknown> };
 }
 
-test("an already-entered Git mutation rejects runDag and its failure does not mark the task failed", { timeout: 20000 }, async (t) => {
+test("an already-entered Git mutation rejects runDag and its failure does not mark the task failed", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = fixture(t, async function* (input) {
     writeFileSync(join(input.worktreePath, "child.txt"), "done");
     yield { type: "completed", summary: "Child done." };
@@ -485,7 +489,7 @@ test("an already-entered Git mutation rejects runDag and its failure does not ma
   assert.equal((await f.run(dag.parentTask.id)).ok, true, "A rejected Git operation must release its lease");
 });
 
-test("a real merge held in beforeMerge prevents the same DAG from starting again", { timeout: 20000 }, async (t) => {
+test("a real merge held in beforeMerge prevents the same DAG from starting again", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = fixture(t, async function* (input) {
     writeFileSync(join(input.worktreePath, "child.txt"), "done");
     yield { type: "completed", summary: "Child done." };
@@ -511,7 +515,7 @@ test("a real merge held in beforeMerge prevents the same DAG from starting again
   assert.equal(await f.runtime.orchestrator.mutateTaskWorkspace(dag.parentTask.id, async () => "released"), "released");
 });
 
-test("cancelling after DAG integration status prevents the Git merge from starting", { timeout: 20000 }, async (t) => {
+test("cancelling after DAG integration status prevents the Git merge from starting", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = fixture(t, async function* (input) {
     writeFileSync(join(input.worktreePath, "child.txt"), "done");
     yield { type: "completed", summary: "Child done." };
@@ -545,7 +549,7 @@ test("cancelling after DAG integration status prevents the Git merge from starti
 });
 
 for (const requestCount of [2, 4]) {
-  test(`${requestCount} simultaneous rescue requests integrate the same child exactly once`, { timeout: 20000 }, async (t) => {
+  test(`${requestCount} simultaneous rescue requests integrate the same child exactly once`, { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
     const f = fixture(t, async function* (input) {
       writeFileSync(join(input.worktreePath, "child.txt"), "done");
       yield { type: "completed", summary: "Child done." };
@@ -574,7 +578,7 @@ for (const requestCount of [2, 4]) {
   });
 }
 
-test("an idle DAG rescue integration reserves its parent against writes, verify, and old-alias HTTP cleanup", { timeout: 20000 }, async (t) => {
+test("an idle DAG rescue integration reserves its parent against writes, verify, and old-alias HTTP cleanup", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = fixture(t, async function* (input) {
     writeFileSync(join(input.worktreePath, "child.txt"), "done");
     yield { type: "completed", summary: "Directly rescued child is ready." };
@@ -625,7 +629,7 @@ test("an idle DAG rescue integration reserves its parent against writes, verify,
 });
 
 for (const action of ["run", "verify"] as const) {
-  test(`a symlink in the parent directory cannot hide an integration workspace from external ${action}`, { timeout: 20000 }, async (t) => {
+  test(`a symlink in the parent directory cannot hide an integration workspace from external ${action}`, { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
     let entered: Gate;
     let release: Gate;
     const f = fixture(t, async function* (input, task) {
@@ -662,7 +666,7 @@ for (const action of ["run", "verify"] as const) {
   });
 }
 
-test("Brain exposes parent acceptanceCriteria in its DAG tool schema and propagates real tool arguments", { timeout: 20000 }, async (t) => {
+test("Brain exposes parent acceptanceCriteria in its DAG tool schema and propagates real tool arguments", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const marker = "BRAIN_PARENT_CRITERION_9F42";
   let calls = 0;
   let entered: Gate;
@@ -709,7 +713,7 @@ test("Brain exposes parent acceptanceCriteria in its DAG tool schema and propaga
   assert.equal(f.runtime.ledger.getTask(parentId)!.status, "READY_FOR_HUMAN");
 });
 
-test("HTTP cleanup of an old parent alias is rejected while the DAG is running", { timeout: 20000 }, async (t) => {
+test("HTTP cleanup of an old parent alias is rejected while the DAG is running", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   let entered: Gate;
   let release: Gate;
   const f = fixture(t, async function* (input) {
@@ -738,7 +742,7 @@ test("HTTP cleanup of an old parent alias is rejected while the DAG is running",
   assert.equal((await running).ok, true);
 });
 
-test("HTTP cleanup already inside removeWorktree blocks runDag until its real Git mutation exits", { timeout: 20000 }, async (t) => {
+test("HTTP cleanup already inside removeWorktree blocks runDag until its real Git mutation exits", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = fixture(t, async function* () {
     yield { type: "completed", summary: "No Worker should start during cleanup." };
   });
@@ -766,7 +770,7 @@ test("HTTP cleanup already inside removeWorktree blocks runDag until its real Gi
   assert.equal(f.runtime.ledger.getTask(dag.parentTask.id)!.failure, undefined);
 });
 
-test("cancelling a held beforeMerge hook never invokes mergeWorktree or changes the main checkout", { timeout: 20000 }, async (t) => {
+test("cancelling a held beforeMerge hook never invokes mergeWorktree or changes the main checkout", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = fixture(t, async function* (input) {
     writeFileSync(join(input.worktreePath, "feature.txt"), "isolated feature\n");
     yield { type: "completed", summary: "Feature prepared in its isolated worktree." };
@@ -801,8 +805,9 @@ test("cancelling a held beforeMerge hook never invokes mergeWorktree or changes 
   assert.equal(f.events.some((event) => event.taskId === task.id && event.type === "task.merged"), false);
 });
 
-test("failed conflict cleanup snapshots nonconflicted fix edits before recovering the pre-merge integration HEAD", { timeout: 20000 }, async (t) => {
+test("failed conflict cleanup snapshots nonconflicted fix edits before recovering the pre-merge integration HEAD", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   let roots: Gate;
+  let alphaIntegrated: Gate;
   let rootStarts = 0;
   let ordinaryAbortRefused = false;
   let preMergeHead = "";
@@ -825,13 +830,18 @@ test("failed conflict cleanup snapshots nonconflicted fix edits before recoverin
     rootStarts += 1;
     if (rootStarts === 2) roots.resolve();
     await roots.promise;
-    if (task.dagKey === "beta") await new Promise((resolve) => setTimeout(resolve, 40));
+    if (task.dagKey === "beta") await alphaIntegrated.promise;
     writeFileSync(join(input.worktreePath, "shared.mjs"), `export const FEATURES=["base","${task.dagKey}"];\n`);
     if (task.dagKey === "beta") writeFileSync(join(input.worktreePath, "other.txt"), "BETA_OTHER\n");
     yield { type: "completed", summary: `Added ${task.dagKey}.` };
   }, { files: { "shared.mjs": 'export const FEATURES=["base"];\n', "other.txt": "BASE_OTHER\n" } });
   roots = f.gate();
+  alphaIntegrated = f.gate();
   const dag = await f.dag(conflictingNodes);
+  const alphaId = dag.children.find((child) => child.dagKey === "alpha")!.id;
+  f.runtime.bus.on("dag.node_integrated", (event) => {
+    if (event.taskId === alphaId) alphaIntegrated.resolve();
+  });
   const abortCalls: Array<{ worktreePath: string; recoveryTaskId?: string }> = [];
   const abort = f.runtime.workspace.abortMergeInWorktree.bind(f.runtime.workspace);
   f.runtime.workspace.abortMergeInWorktree = async (...args) => {
@@ -870,7 +880,7 @@ test("failed conflict cleanup snapshots nonconflicted fix edits before recoverin
   assert.equal(f.events.some((event) => event.type === "dag.completed"), false);
 });
 
-test("a synchronous cancellation listener on parent READY prevents a commandless DAG completion event", { timeout: 20000 }, async (t) => {
+test("a synchronous cancellation listener on parent READY prevents a commandless DAG completion event", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = fixture(t, async function* (input) {
     writeFileSync(join(input.worktreePath, "child.txt"), "done");
     yield { type: "completed", summary: "Child done." };
@@ -896,7 +906,7 @@ test("a synchronous cancellation listener on parent READY prevents a commandless
   assert.equal(f.runtime.orchestrator.getActiveTaskIds().includes(dag.parentTask.id), false);
 });
 
-test("ordinary abort without a recovery owner reports Git failure and retains unresolved edits", { timeout: 20000 }, async (t) => {
+test("ordinary abort without a recovery owner reports Git failure and retains unresolved edits", { timeout: 20000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = fixture(t, async function* () {
     yield { type: "completed", summary: "No Worker is needed for the adapter test." };
   }, { files: { "shared.mjs": 'export const FEATURES=["base"];\n', "other.txt": "BASE_OTHER\n" } });

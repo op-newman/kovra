@@ -317,6 +317,76 @@ test("Workspace v2: .worktreeinclude + .kovra/workspace.json bootstrap (symlinks
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+test("Apply-to-Local skips unignored bootstrap copies/symlinks while preserving missing-symlink new files and tracked special-char edits", async () => {
+  const repoDir = mkdtempSync(join(tmpdir(), "kovra-wsv2-edge-"));
+  execFileSync("git", ["init"], { cwd: repoDir, windowsHide: true });
+  execFileSync("git", ["config", "user.email", "kovra-test@example.com"], { cwd: repoDir, windowsHide: true });
+  execFileSync("git", ["config", "user.name", "Kovra Test"], { cwd: repoDir, windowsHide: true });
+  // Deliberately omit .env.local and vendor_cache from .gitignore to test unignored bootstrap collision handling!
+  writeFileSync(join(repoDir, ".gitignore"), `.kovra/\n`, "utf8");
+  mkdirSync(join(repoDir, "src", "[id]"), { recursive: true });
+  writeFileSync(join(repoDir, "src", "[id]", "page.mjs"), "export const id = 1;\n", "utf8");
+  mkdirSync(join(repoDir, "shared_cfg"), { recursive: true });
+  writeFileSync(join(repoDir, "shared_cfg", "tracked.mjs"), "export const tracked = 1;\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: repoDir, windowsHide: true });
+  execFileSync("git", ["commit", "-m", "init"], { cwd: repoDir, windowsHide: true });
+
+  const dataDir = join(repoDir, ".kovra");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(join(repoDir, "vendor_cache"), { recursive: true });
+  writeFileSync(join(repoDir, "vendor_cache", "lib.txt"), "cached-dep-v1\n", "utf8");
+  writeFileSync(join(repoDir, ".env.local"), "SECRET=keep-me\n", "utf8");
+  writeFileSync(join(repoDir, ".worktreeinclude"), ".env.local\n", "utf8");
+  writeFileSync(
+    join(dataDir, "workspace.json"),
+    JSON.stringify({
+      symlinks: ["vendor_cache", "missing_cache"],
+      includeFiles: ["shared_cfg"],
+    }),
+    "utf8",
+  );
+
+  try {
+    const worker = new MockDriver({
+      id: "codex",
+      handler: async function* (input) {
+        // 1. Legitimate new file under a configured symlink path that did NOT exist at bootstrap time
+        mkdirSync(join(input.worktreePath, "missing_cache"), { recursive: true });
+        writeFileSync(join(input.worktreePath, "missing_cache", "generated.mjs"), "export const ok = true;\n", "utf8");
+        // 2. Tracked edit in a directory matching includeFiles
+        writeFileSync(join(input.worktreePath, "shared_cfg", "tracked.mjs"), "export const tracked = 2;\n", "utf8");
+        // 3. Tracked edit in a path containing glob metacharacters `[id]`
+        writeFileSync(join(input.worktreePath, "src", "[id]", "page.mjs"), "export const id = 2;\n", "utf8");
+        yield { type: "completed", summary: "Applied all edge edits" };
+      },
+    });
+    const runtime = createKovraRuntime({ repoPath: repoDir, dataDir, drivers: [worker] });
+    try {
+      const task = await runtime.orchestrator.createTask({
+        repoPath: repoDir,
+        goal: "Test apply-local bootstrap and literal pathspec edge cases",
+        workspaceMode: "isolated",
+        detachedHead: true,
+      });
+      await runtime.orchestrator.runTask(task.id);
+      const { result } = await runtime.orchestrator.applyTaskToLocal(task.id);
+      assert.equal(result.ok, true, `Expected Apply-to-Local to succeed, got: ${result.error}`);
+      assert.equal(result.appliedFiles.includes("missing_cache/generated.mjs"), true);
+      assert.equal(result.appliedFiles.includes("shared_cfg/tracked.mjs"), true);
+      assert.equal(result.appliedFiles.includes("src/[id]/page.mjs"), true);
+      assert.equal(result.appliedFiles.includes(".env.local"), false, "Unmodified bootstrap copy must be skipped");
+      assert.equal(result.appliedFiles.includes("vendor_cache"), false, "Bootstrap symlink must be skipped");
+      assert.match(readFileSync(join(repoDir, "missing_cache", "generated.mjs"), "utf8"), /ok = true/);
+      assert.match(readFileSync(join(repoDir, "shared_cfg", "tracked.mjs"), "utf8"), /tracked = 2/);
+      assert.match(readFileSync(join(repoDir, "src", "[id]", "page.mjs"), "utf8"), /id = 2/);
+    } finally {
+      runtime.close();
+    }
+  } finally {
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

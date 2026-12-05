@@ -23,17 +23,20 @@ function deferred<T = void>() {
   return { promise, resolve };
 }
 
+const WIN_TIMEOUT_SCALE = process.platform === "win32" ? 6 : 1;
+
 async function within<T>(promise: Promise<T>, label: string, ms = 3000): Promise<T> {
+  const effectiveMs = ms * WIN_TIMEOUT_SCALE;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([promise, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(label)), ms);
+      timer = setTimeout(() => reject(new Error(label)), effectiveMs);
     })]);
   } finally { clearTimeout(timer); }
 }
 
 async function until(predicate: () => boolean, label: string): Promise<void> {
-  const deadline = Date.now() + 3000;
+  const deadline = Date.now() + 3000 * WIN_TIMEOUT_SCALE;
   while (!predicate()) {
     if (Date.now() >= deadline) throw new Error(label);
     await new Promise((resolve) => setTimeout(resolve, 5));
@@ -139,7 +142,7 @@ const failureCases = [
 
 for (const failure of failureCases) {
   for (const route of ["sync run", "sync dispatch", "async run", "async dispatch", "create autoRun"]) {
-    test(`${route} records ${failure.name} without starting alternatives`, { timeout: 10_000 }, async (t) => {
+    test(`${route} records ${failure.name} without starting alternatives`, { timeout: 10_000 * WIN_TIMEOUT_SCALE }, async (t) => {
       const codex = worker();
       const claude = worker("claude-code");
       claude.setAvailable(false);
@@ -180,7 +183,7 @@ for (const failure of failureCases) {
 }
 
 for (const mode of ["throw", "timeout"] as const) {
-  test(`router isolates a ${mode} probe in automatic selection and fleet health`, { timeout: 10_000 }, async (t) => {
+  test(`router isolates a ${mode} probe in automatic selection and fleet health`, { timeout: 10_000 * WIN_TIMEOUT_SCALE }, async (t) => {
     const healthy = worker("claude-code");
     const broken = worker();
     const f = fixture(t, [broken, healthy]);
@@ -199,7 +202,7 @@ for (const mode of ["throw", "timeout"] as const) {
   });
 }
 
-test("HTTP fleet health and Brain remain available when an unrelated probe throws", { timeout: 10_000 }, async (t) => {
+test("HTTP fleet health and Brain remain available when an unrelated probe throws", { timeout: 10_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const codex = worker();
   const broken = worker("claude-code");
   broken.probeHealth = async () => { throw new Error("Unrelated controlled probe failure"); };
@@ -219,7 +222,7 @@ test("HTTP fleet health and Brain remain available when an unrelated probe throw
   assert.equal(modelCalls, 1);
 });
 
-test("an aborted Router probe rejects promptly without waiting for its timeout", { timeout: 10_000 }, async (t) => {
+test("an aborted Router probe rejects promptly without waiting for its timeout", { timeout: 10_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const codex = worker();
   const f = fixture(t, [codex]);
   const entered = f.gate();
@@ -236,7 +239,7 @@ test("an aborted Router probe rejects promptly without waiting for its timeout",
 });
 
 for (const softFallback of [false, true]) {
-  test(`cancellation during ${softFallback ? "soft-exclusion " : ""}routing cannot start fallback or record failure`, { timeout: 10_000 }, async (t) => {
+  test(`cancellation during ${softFallback ? "soft-exclusion " : ""}routing cannot start fallback or record failure`, { timeout: 10_000 * WIN_TIMEOUT_SCALE }, async (t) => {
     const codex = worker();
     const pending = worker("claude-code");
     const f = fixture(t, [codex, pending]);
@@ -260,7 +263,7 @@ for (const softFallback of [false, true]) {
   });
 }
 
-test("busy admission errors do not overwrite the running owner's state or failure history", { timeout: 10_000 }, async (t) => {
+test("busy admission errors do not overwrite the running owner's state or failure history", { timeout: 10_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const entered = deferred();
   const release = deferred();
   const codex = worker("codex", async function* () { entered.resolve(); await release.promise;
@@ -296,7 +299,7 @@ function toolCompleter(name: string, args: () => Record<string, unknown>): Brain
 }
 
 for (const tool of ["create_and_dispatch_task", "dispatch_worker"]) {
-  test(`Brain ${tool} returns actual automatic selection before worker completion`, { timeout: 10_000 }, async (t) => {
+  test(`Brain ${tool} returns actual automatic selection before worker completion`, { timeout: 10_000 * WIN_TIMEOUT_SCALE }, async (t) => {
     const entered = deferred();
     const release = deferred();
     const claude = worker("claude-code", async function* () { entered.resolve(); await release.promise;
@@ -333,7 +336,7 @@ for (const tool of ["create_and_dispatch_task", "dispatch_worker"]) {
     assert.equal(f.runtime.ledger.getTask(taskId)!.status, "READY_FOR_HUMAN");
   });
 
-  test(`Brain ${tool} returns selection failure without hanging or starting alternatives`, { timeout: 10_000 }, async (t) => {
+  test(`Brain ${tool} returns selection failure without hanging or starting alternatives`, { timeout: 10_000 * WIN_TIMEOUT_SCALE }, async (t) => {
     let taskId = "";
     const codex = worker();
     const f = fixture(t, [codex], { brainCompleter: toolCompleter(tool, () => ({ taskId, goal: "Unknown engine",
@@ -350,7 +353,7 @@ for (const tool of ["create_and_dispatch_task", "dispatch_worker"]) {
     assert.equal(f.runtime.brain.getActiveWorkers().length, 0);
   });
 
-  test(`Brain ${tool} settles a selection receipt when cancelled before routing`, { timeout: 10_000 }, async (t) => {
+  test(`Brain ${tool} settles a selection receipt when cancelled before routing`, { timeout: 10_000 * WIN_TIMEOUT_SCALE }, async (t) => {
     let taskId = "";
     const codex = worker();
     const f = fixture(t, [codex], { brainCompleter: toolCompleter(tool, () => ({ taskId,
@@ -381,7 +384,7 @@ for (const tool of ["create_and_dispatch_task", "dispatch_worker"]) {
   });
 }
 
-test("a retry's verification failure replaces its earlier routing failure", { timeout: 10_000 }, async (t) => {
+test("a retry's verification failure replaces its earlier routing failure", { timeout: 10_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const codex = worker();
   const f = fixture(t, [codex], { configOverrides: { autoVerify: true } });
   const task = await f.task("Retry failed routing", "controlled verification");
@@ -401,7 +404,7 @@ test("a retry's verification failure replaces its earlier routing failure", { ti
   assert.equal(f.runtime.ledger.getTaskEvents(task.id, 100).filter((event) => event.eventType === "task.failed").length, 2);
 });
 
-test("successful manual verification and no-op workflows preserve an earlier routing failure", { timeout: 10_000 }, async (t) => {
+test("successful manual verification and no-op workflows preserve an earlier routing failure", { timeout: 10_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const f = fixture(t, [worker()]);
   const task = await f.task();
   await assert.rejects(f.runtime.orchestrator.runTask(task.id, { driverId: "missing-engine" }));

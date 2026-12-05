@@ -613,6 +613,7 @@ export interface KovraSystemEvent {
     | "trigger.fired"
     | "notification.sent"
     | "driver.cooldown"
+    | "daemon.lease_lost"
     | "verification.completed"
     | "watchdog.alert"
     | "hook.blocked";

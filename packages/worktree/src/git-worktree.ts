@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync } from "node:fs";
+import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { promisify } from "node:util";
@@ -1221,6 +1221,7 @@ export class GitWorktreeManager implements WorkspaceAdapter {
         error: `Failed to snapshot source worktree: ${srcSnap.error ?? "unknown"}`,
       };
     }
+    const srcSnapRef = srcSnap.ref;
 
     // 3. Find merge-base between source worktree HEAD and local main repo HEAD.
     const localHead = await runGit(absRepo, ["rev-parse", "HEAD"]);
@@ -1229,17 +1230,138 @@ export class GitWorktreeManager implements WorkspaceAdapter {
       : { ok: false, stdout: "", stderr: "" };
     const baseSha = baseRes.ok && baseRes.stdout.trim() ? baseRes.stdout.trim() : "HEAD";
 
-    const [namesRes, patchRes] = await Promise.all([
-      runGit(absRepo, ["diff", "--name-only", baseSha, srcSnap.ref]),
-      runGit(absRepo, ["diff", "--binary", baseSha, srcSnap.ref]),
-    ]);
+    const nameStatusRes = await runGit(absRepo, ["diff", "--name-status", "-z", baseSha, srcSnap.ref]);
+    if (!nameStatusRes.ok) {
+      await this.restoreCheckpoint(absRepo, backup.ref);
+      return {
+        ok: false,
+        appliedFiles: [],
+        backupCheckpointRef: backup.ref,
+        error: `Failed to compute worktree diff: ${nameStatusRes.stderr || nameStatusRes.stdout}`,
+      };
+    }
 
-    const appliedFiles = namesRes.stdout
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter((s) => Boolean(s) && !s.startsWith(".kovra/"));
+    const { config, worktreeIncludeEntries } = this.getWorkspaceProjectConfig(absRepo);
+    const normalizeRel = (p: string) => p.replace(/\\/g, "/").replace(/^\/+|\/+$/g, "");
+    const configuredSymlinks = new Set(
+      (Array.isArray(config.symlinks) ? config.symlinks : []).map(normalizeRel).filter(Boolean),
+    );
+    const configuredCopies = new Set(
+      [
+        ...worktreeIncludeEntries,
+        ...(Array.isArray(config.includeFiles) ? config.includeFiles : []),
+      ]
+        .map(normalizeRel)
+        .filter(Boolean),
+    );
+    const matchesConfiguredEntry = (rel: string, entries: Set<string>): boolean => {
+      const norm = normalizeRel(rel);
+      for (const entry of entries) {
+        if (norm === entry || norm.startsWith(`${entry}/`)) return true;
+      }
+      return false;
+    };
+    const isBootstrapArtifactToSkip = async (relPath: string): Promise<boolean> => {
+      const norm = normalizeRel(relPath);
+      if (!norm || norm === ".kovra" || norm.startsWith(".kovra/")) return true;
 
-    if (appliedFiles.length === 0 || !patchRes.stdout.trim()) {
+      const wtFull = join(absWt, norm);
+      const repoFull = join(absRepo, norm);
+
+      // 1. Skip actual bootstrap symlinks/junctions pointing back to the matching local repo path.
+      //    Verify the actual link/mode rather than trusting config alone, so a real new file created
+      //    when no symlink existed is never dropped.
+      let isActualBootstrapSymlink = false;
+      try {
+        const wtLstat = lstatSync(wtFull);
+        if (wtLstat.isSymbolicLink()) {
+          const linkTarget = resolve(dirname(wtFull), readlinkSync(wtFull));
+          const expectedTarget = existsSync(repoFull) ? realpathSync(repoFull) : resolve(repoFull);
+          const resolvedTarget = existsSync(linkTarget) ? realpathSync(linkTarget) : linkTarget;
+          const samePath =
+            process.platform === "win32"
+              ? resolvedTarget.toLowerCase() === expectedTarget.toLowerCase()
+              : resolvedTarget === expectedTarget;
+          if (samePath) isActualBootstrapSymlink = true;
+        }
+      } catch {
+        // Check snapshot tree mode below in case worktree entry was already modified or symlinked on POSIX.
+      }
+      if (!isActualBootstrapSymlink && configuredSymlinks.has(norm) && existsSync(repoFull)) {
+        const lsRes = await runGit(
+          absRepo,
+          ["ls-tree", "-z", srcSnapRef, "--", norm],
+          { GIT_LITERAL_PATHSPECS: "1" },
+        );
+        if (lsRes.ok && lsRes.stdout.startsWith("120000 ")) {
+          const blobRes = await runGit(absRepo, ["cat-file", "blob", `${srcSnapRef}:${norm}`]);
+          if (blobRes.ok && blobRes.stdout.trim()) {
+            const linkTarget = resolve(dirname(wtFull), blobRes.stdout.trim());
+            const expectedTarget = resolve(repoFull);
+            const samePath =
+              process.platform === "win32"
+                ? linkTarget.toLowerCase() === expectedTarget.toLowerCase()
+                : linkTarget === expectedTarget;
+            if (samePath) isActualBootstrapSymlink = true;
+          }
+        }
+      }
+      if (isActualBootstrapSymlink) return true;
+
+      // 2. Skip unmodified bootstrap copies (.worktreeinclude / includeFiles / symlink copy-fallback)
+      //    only when the exact same file already exists byte-for-byte in the local repo.
+      const inBootstrapCopyScope =
+        matchesConfiguredEntry(norm, configuredCopies) || matchesConfiguredEntry(norm, configuredSymlinks);
+      if (inBootstrapCopyScope && existsSync(repoFull) && existsSync(wtFull)) {
+        try {
+          const repoStat = lstatSync(repoFull);
+          const wtStat = lstatSync(wtFull);
+          if (repoStat.isFile() && wtStat.isFile() && repoStat.size === wtStat.size) {
+            if (Buffer.compare(readFileSync(repoFull), readFileSync(wtFull)) === 0) {
+              return true;
+            }
+          }
+        } catch {
+          // If comparison fails, err on the side of preserving user/worker changes.
+        }
+      }
+
+      return false;
+    };
+
+    const tokens = nameStatusRes.stdout.split("\0");
+    const appliedFiles: string[] = [];
+    const literalPathspecs = new Set<string>();
+    for (let i = 0; i < tokens.length; ) {
+      const status = tokens[i++];
+      if (!status) break;
+      const code = status[0];
+      if (code === "R" || code === "C") {
+        const oldPath = tokens[i++];
+        const newPath = tokens[i++];
+        if (!oldPath || !newPath) break;
+        const normOld = normalizeRel(oldPath);
+        const normNew = normalizeRel(newPath);
+        if (normNew.startsWith(".kovra/") || normNew === ".kovra") continue;
+        // Renames/copies always originate from a tracked file in baseSha: never skip them.
+        appliedFiles.push(normNew);
+        literalPathspecs.add(normOld);
+        literalPathspecs.add(normNew);
+      } else {
+        const filePath = tokens[i++];
+        if (!filePath) break;
+        const norm = normalizeRel(filePath);
+        if (!norm || norm === ".kovra" || norm.startsWith(".kovra/")) continue;
+        // Tracked modifications/deletions/typechanges (non-'A') are NEVER excluded.
+        if (code === "A" && (await isBootstrapArtifactToSkip(norm))) {
+          continue;
+        }
+        appliedFiles.push(norm);
+        literalPathspecs.add(norm);
+      }
+    }
+
+    if (appliedFiles.length === 0 || literalPathspecs.size === 0) {
       return {
         ok: true,
         appliedFiles: [],
@@ -1247,11 +1369,43 @@ export class GitWorktreeManager implements WorkspaceAdapter {
       };
     }
 
-    // 4. Write patch to temp file and apply cleanly with 3-way fallback.
+    // 4. Generate patch strictly for the filtered literal paths (no glob expansion) and apply cleanly.
     const patchFile = join(tmpdir(), `kovra-apply-${randomUUID().slice(0, 10)}.patch`);
     try {
-      const { writeFileSync } = await import("node:fs");
-      writeFileSync(patchFile, patchRes.stdout, "utf8");
+      const pathList = [...literalPathspecs];
+      const patchChunks: string[] = [];
+      const CHUNK_SIZE = 150;
+      for (let offset = 0; offset < pathList.length; offset += CHUNK_SIZE) {
+        const chunk = pathList.slice(offset, offset + CHUNK_SIZE);
+        const patchRes = await runGit(
+          absRepo,
+          ["diff", "--binary", baseSha, srcSnap.ref, "--", ...chunk],
+          { GIT_LITERAL_PATHSPECS: "1" },
+        );
+        if (!patchRes.ok) {
+          await this.restoreCheckpoint(absRepo, backup.ref);
+          return {
+            ok: false,
+            appliedFiles: [],
+            backupCheckpointRef: backup.ref,
+            error: `Failed to generate apply patch: ${patchRes.stderr || patchRes.stdout}`,
+          };
+        }
+        if (patchRes.stdout) {
+          patchChunks.push(patchRes.stdout);
+        }
+      }
+
+      const fullPatch = patchChunks.join("");
+      if (!fullPatch.trim()) {
+        return {
+          ok: true,
+          appliedFiles: [],
+          backupCheckpointRef: backup.ref,
+        };
+      }
+
+      writeFileSync(patchFile, fullPatch, "utf8");
       const applyRes = await runGit(absRepo, ["apply", "--3way", "--whitespace=nowarn", patchFile]);
       if (!applyRes.ok) {
         // Restore main repo cleanly if partial apply failed

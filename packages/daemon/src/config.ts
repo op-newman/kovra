@@ -274,6 +274,7 @@ export function createKovraRuntime(options: CreateRuntimeOptions = {}): KovraRun
     updateBrainConfig,
     updateNotificationConfig,
     close: () => {
+      brain.close();
       eventEngine.stop();
       notifier.stop();
       for (const drv of router.list()) {

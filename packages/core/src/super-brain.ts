@@ -80,6 +80,7 @@ export class KovraSuperBrain {
   private processingQueue: Promise<unknown> = Promise.resolve();
   private thinking = false;
   private thinkingSessionId?: string;
+  private closed = false;
 
   constructor(deps: {
     orchestrator: KovraOrchestrator;
@@ -121,6 +122,16 @@ export class KovraSuperBrain {
   }
 
   clearAllActiveWorkers(): void {
+    this.activeWorkers.clear();
+  }
+
+  close(): void {
+    this.closed = true;
+    if (this.batchTimer) {
+      clearTimeout(this.batchTimer);
+      this.batchTimer = undefined;
+    }
+    this.pendingSystemEvents.length = 0;
     this.activeWorkers.clear();
   }
 
@@ -213,6 +224,7 @@ export class KovraSuperBrain {
    * Routes task-scoped events back to the conversation session that originated the task so older tasks never hijack new topics.
    */
   enqueueExternalEvent(source: string, summary: string, taskId?: string, targetSessionId?: string): void {
+    if (this.closed) return;
     if (!this.config.enabled && !this.customCompleter) return;
     if (!this.customCompleter && (!this.config.baseUrl || !this.config.model)) return;
 
@@ -233,6 +245,7 @@ export class KovraSuperBrain {
     const delayMs = this.config.eventBatchWindowMs ?? 1000;
     this.batchTimer = setTimeout(() => {
       this.batchTimer = undefined;
+      if (this.closed) return;
       const batch = this.pendingSystemEvents.splice(0, this.pendingSystemEvents.length);
       if (batch.length === 0) return;
 
@@ -246,6 +259,7 @@ export class KovraSuperBrain {
       const cancellation = this.orchestrator.getCancellationSnapshot();
       for (const [sessionId, sessionBatch] of bySession.entries()) {
         void this.enqueueSerialized(async () => {
+          if (this.closed) return undefined;
           // Deduplicate events for tasks that the Brain already inspected after the event occurred.
           const fresh = sessionBatch.filter((item) => {
             if (!item.taskId) return true;
@@ -257,9 +271,12 @@ export class KovraSuperBrain {
             .map((item) => `- [${item.source}] ${item.summary}`)
             .join("\n")}\n\nDecide whether to take a follow-up action (e.g. inspect full output, consult peer, verify, handoff, dispatch next step) or summarize concise progress to the user.`;
           const res = await this.runBrainTurn("event", digest, cancellation, sessionId);
-          this.orchestrator.ledger.incrementBrainSessionUnread(sessionId);
+          if (!this.closed) {
+            this.orchestrator.ledger.incrementBrainSessionUnread(sessionId);
+          }
           return res;
         }).catch((err) => {
+          if (this.closed) return;
           const message = err instanceof Error ? err.message : String(err);
           const errorRecord: BrainMessageRecord = {
             id: `bm_${randomUUID().slice(0, 8)}`,
@@ -768,6 +785,7 @@ export class KovraSuperBrain {
           void this.orchestrator
             .consult(taskId, { driverId, question, includeDiff: true })
             .then((record) => {
+              if (this.closed) return;
               this.enqueueExternalEvent(
                 "consult.completed",
                 `Peer consultation on ${taskId} by ${record.driverId} finished: "${record.answer.slice(0, 600)}"`,
@@ -775,6 +793,7 @@ export class KovraSuperBrain {
               );
             })
             .catch((err) => {
+              if (this.closed) return;
               this.enqueueExternalEvent(
                 "consult.failed",
                 `Peer consultation on ${taskId} failed: ${err instanceof Error ? err.message : String(err)}`,
@@ -1129,6 +1148,7 @@ export class KovraSuperBrain {
         stopWaiting();
         if (!selected) rejectSelection(new Error(`Task ${task.id} ended with status=${finished.status} before an engine was selected.`));
         clearWorker();
+        if (this.closed) return;
         if (finished.status === "CANCELLED" || finished.status === "STOPPING") {
           return;
         }
@@ -1164,6 +1184,7 @@ export class KovraSuperBrain {
         stopWaiting();
         rejectSelection(err);
         clearWorker();
+        if (this.closed) return;
         const latest = this.orchestrator.ledger.getTask(task.id);
         if (latest?.status === "CANCELLED" || latest?.status === "STOPPING") {
           return;
@@ -1190,6 +1211,7 @@ export class KovraSuperBrain {
       .runTaskDag(parentTask.id)
       .then((res) => {
         this.activeWorkers.delete(parentTask.id);
+        if (this.closed) return;
         if (res.parentTask.status === "CANCELLED" || res.parentTask.status === "STOPPING") {
           return;
         }
@@ -1204,6 +1226,7 @@ export class KovraSuperBrain {
       })
       .catch((err) => {
         this.activeWorkers.delete(parentTask.id);
+        if (this.closed) return;
         const latest = this.orchestrator.ledger.getTask(parentTask.id);
         if (latest?.status === "CANCELLED" || latest?.status === "STOPPING") return;
         this.enqueueExternalEvent(
@@ -1240,9 +1263,11 @@ export class KovraSuperBrain {
       })
       .then(async ({ pack, task: finished }) => {
         clearWorker();
+        if (this.closed) return;
         if (finished.status === "CANCELLED" || finished.status === "STOPPING") return;
         if (finished.parentTaskId && finished.status === "READY_FOR_HUMAN" && !finished.integratedAt) {
           const heal = await this.orchestrator.dag.integrateRescuedChild(finished.id);
+          if (this.closed) return;
           if (heal.shouldResumeDag && heal.parentTaskId) {
             const parent = this.orchestrator.ledger.getTask(heal.parentTaskId);
             if (parent) {
@@ -1254,6 +1279,7 @@ export class KovraSuperBrain {
             return;
           }
         }
+        if (this.closed) return;
         this.enqueueExternalEvent(
           "handoff.completed",
           `Task ${finished.id} handoff ${pack.id} (${pack.fromDriver} -> ${finished.runs.at(-1)?.driverId ?? "?"}) completed with status=${finished.status}`,
@@ -1262,6 +1288,7 @@ export class KovraSuperBrain {
       })
       .catch((err) => {
         clearWorker();
+        if (this.closed) return;
         const latest = this.orchestrator.ledger.getTask(task.id);
         if (latest?.status === "CANCELLED" || latest?.status === "STOPPING") return;
         this.enqueueExternalEvent(

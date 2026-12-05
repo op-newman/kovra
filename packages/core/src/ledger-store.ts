@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
+import { hostname } from "node:os";
 import { basename, dirname, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
@@ -8,6 +9,7 @@ import {
   type BrainSessionRow,
   type ConsultationRow,
   type CooldownRow,
+  type DaemonLeaseRow,
   type DeadEndRow,
   type DecisionRow,
   type EscalationRow,
@@ -45,6 +47,58 @@ import type {
 } from "./types.ts";
 
 export { extractRecallTokens, MemoryRecallStore } from "./memory-recall-store.ts";
+
+export interface DaemonLeaseRecord {
+  leaseKey: string;
+  ownerId: string;
+  pid: number;
+  host: string;
+  acquiredAt: number;
+  heartbeatAt: number;
+  expiresAt: number;
+}
+
+export interface DaemonLeaseAcquireResult {
+  acquired: boolean;
+  lease: DaemonLeaseRecord;
+  replacedDeadOwner?: DaemonLeaseRecord;
+  replacedOwnerReason?: "dead_local_pid" | "expired";
+  conflict?: DaemonLeaseRecord;
+}
+
+export class DaemonLeaseConflictError extends Error {
+  readonly lease: DaemonLeaseRecord;
+  constructor(lease: DaemonLeaseRecord) {
+    super(
+      `Another Kovra daemon instance already holds active lease '${lease.leaseKey}' (owner=${lease.ownerId}, pid=${lease.pid}, host=${lease.host}, expiresAt=${new Date(lease.expiresAt).toISOString()}).`,
+    );
+    this.name = "DaemonLeaseConflictError";
+    this.lease = lease;
+  }
+}
+
+export function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    return code === "EPERM";
+  }
+}
+
+function mapDaemonLeaseRow(row: DaemonLeaseRow): DaemonLeaseRecord {
+  return {
+    leaseKey: row.lease_key,
+    ownerId: row.owner_id,
+    pid: row.pid,
+    host: row.host,
+    acquiredAt: row.acquired_at,
+    heartbeatAt: row.heartbeat_at,
+    expiresAt: row.expires_at,
+  };
+}
 
 export class LedgerStore {
   private readonly db: DatabaseSync;
@@ -358,14 +412,20 @@ export class LedgerStore {
       .run(toDriver, JSON.stringify(pack), handoffId);
   }
 
-  reconcileStaleRuns(reason = "Interrupted by previous daemon stop/restart"): string[] {
+  reconcileStaleRuns(
+    reason = "Interrupted by previous daemon stop/restart",
+    options: { includeStopping?: boolean; deadOwnerPid?: number } = {},
+  ): string[] {
     const now = Date.now();
+    const statuses = options.includeStopping
+      ? "('RUNNING', 'VERIFYING', 'HANDING_OFF', 'INTEGRATING', 'STOPPING')"
+      : "('RUNNING', 'VERIFYING', 'HANDING_OFF', 'INTEGRATING')";
     const staleTasks = this.db
       .prepare(`
-        SELECT id FROM tasks
-        WHERE status IN ('RUNNING', 'VERIFYING', 'HANDING_OFF', 'INTEGRATING')
+        SELECT id, status FROM tasks
+        WHERE status IN ${statuses}
       `)
-      .all() as unknown as Array<{ id: string }>;
+      .all() as unknown as Array<{ id: string; status: string }>;
 
     const recoveredIds: string[] = [];
     for (const row of staleTasks) {
@@ -388,7 +448,12 @@ export class LedgerStore {
       this.appendEvent({
         taskId: row.id,
         eventType: "task.recovered",
-        payload: { reason, previousStatus: "stale", newStatus: "CANCELLED" },
+        payload: {
+          reason,
+          previousStatus: row.status,
+          newStatus: "CANCELLED",
+          ...(options.deadOwnerPid !== undefined ? { deadOwnerPid: options.deadOwnerPid } : {}),
+        },
         createdAt: now,
       });
       recoveredIds.push(row.id);
@@ -404,6 +469,145 @@ export class LedgerStore {
       .run(now, reason);
 
     return recoveredIds;
+  }
+
+  recoverOrphanedStoppingTask(taskId: string, reason = "Recovered orphaned STOPPING task after daemon restart"): boolean {
+    const now = Date.now();
+    const existing = this.db
+      .prepare("SELECT id, status FROM tasks WHERE id = ?")
+      .get(taskId) as { id: string; status: string } | undefined;
+    if (!existing || existing.status !== "STOPPING") return false;
+    this.db
+      .prepare(`
+        UPDATE runs
+        SET status = 'INTERRUPTED', ended_at = COALESCE(ended_at, ?), error_message = COALESCE(error_message, ?)
+        WHERE task_id = ? AND status = 'RUNNING'
+      `)
+      .run(now, reason, taskId);
+    this.db
+      .prepare(`
+        UPDATE tasks
+        SET status = 'CANCELLED', active_run_id = NULL, active_driver_id = NULL, updated_at = ?
+        WHERE id = ? AND status = 'STOPPING'
+      `)
+      .run(now, taskId);
+    this.appendEvent({
+      taskId,
+      eventType: "task.recovered",
+      payload: { reason, previousStatus: "STOPPING", newStatus: "CANCELLED", manual: true },
+      createdAt: now,
+    });
+    return true;
+  }
+
+  // === Cross-Process Daemon Lease ===
+
+  getDaemonLease(leaseKey = "daemon:primary"): DaemonLeaseRecord | undefined {
+    const row = this.db
+      .prepare("SELECT * FROM daemon_leases WHERE lease_key = ?")
+      .get(leaseKey) as unknown as DaemonLeaseRow | undefined;
+    return row ? mapDaemonLeaseRow(row) : undefined;
+  }
+
+  acquireDaemonLease(input: {
+    leaseKey?: string;
+    ownerId: string;
+    pid?: number;
+    host?: string;
+    ttlMs?: number;
+    now?: number;
+  }): DaemonLeaseAcquireResult {
+    const leaseKey = input.leaseKey ?? "daemon:primary";
+    const pid = input.pid ?? process.pid;
+    const host = input.host ?? hostname();
+    const ttlMs = Math.max(1000, Math.floor(input.ttlMs ?? 15_000));
+    const now = input.now ?? Date.now();
+    const expiresAt = now + ttlMs;
+
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const existingRow = this.db
+        .prepare("SELECT * FROM daemon_leases WHERE lease_key = ?")
+        .get(leaseKey) as unknown as DaemonLeaseRow | undefined;
+
+      if (existingRow) {
+        const existing = mapDaemonLeaseRow(existingRow);
+        if (existing.ownerId === input.ownerId) {
+          this.db
+            .prepare(`
+              UPDATE daemon_leases
+              SET pid = ?, host = ?, heartbeat_at = ?, expires_at = ?
+              WHERE lease_key = ?
+            `)
+            .run(pid, host, now, expiresAt, leaseKey);
+          this.db.exec("COMMIT");
+          return {
+            acquired: true,
+            lease: { ...existing, pid, host, heartbeatAt: now, expiresAt },
+          };
+        }
+
+        const expired = existing.expiresAt <= now;
+        const deadLocalOwner = existing.host === host && !isProcessAlive(existing.pid);
+        if (!expired && !deadLocalOwner) {
+          this.db.exec("ROLLBACK");
+          return { acquired: false, lease: existing, conflict: existing };
+        }
+
+        this.db
+          .prepare(`
+            UPDATE daemon_leases
+            SET owner_id = ?, pid = ?, host = ?, acquired_at = ?, heartbeat_at = ?, expires_at = ?
+            WHERE lease_key = ?
+          `)
+          .run(input.ownerId, pid, host, now, now, expiresAt, leaseKey);
+        this.db.exec("COMMIT");
+        return {
+          acquired: true,
+          lease: { leaseKey, ownerId: input.ownerId, pid, host, acquiredAt: now, heartbeatAt: now, expiresAt },
+          replacedDeadOwner: existing,
+          replacedOwnerReason: deadLocalOwner ? "dead_local_pid" : "expired",
+        };
+      }
+
+      this.db
+        .prepare(`
+          INSERT INTO daemon_leases (lease_key, owner_id, pid, host, acquired_at, heartbeat_at, expires_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(leaseKey, input.ownerId, pid, host, now, now, expiresAt);
+      this.db.exec("COMMIT");
+      return {
+        acquired: true,
+        lease: { leaseKey, ownerId: input.ownerId, pid, host, acquiredAt: now, heartbeatAt: now, expiresAt },
+      };
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // ignore rollback error
+      }
+      throw err;
+    }
+  }
+
+  renewDaemonLease(leaseKey: string, ownerId: string, ttlMs = 15_000, now = Date.now()): boolean {
+    const expiresAt = now + Math.max(1000, Math.floor(ttlMs));
+    const res = this.db
+      .prepare(`
+        UPDATE daemon_leases
+        SET heartbeat_at = ?, expires_at = ?
+        WHERE lease_key = ? AND owner_id = ?
+      `)
+      .run(now, expiresAt, leaseKey, ownerId);
+    return Number(res.changes) > 0;
+  }
+
+  releaseDaemonLease(leaseKey: string, ownerId: string): boolean {
+    const res = this.db
+      .prepare("DELETE FROM daemon_leases WHERE lease_key = ? AND owner_id = ?")
+      .run(leaseKey, ownerId);
+    return Number(res.changes) > 0;
   }
 
   appendEvent(input: {

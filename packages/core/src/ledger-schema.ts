@@ -189,6 +189,16 @@ export interface TriggerRow {
   created_at: number;
 }
 
+export interface DaemonLeaseRow {
+  lease_key: string;
+  owner_id: string;
+  pid: number;
+  host: string;
+  acquired_at: number;
+  heartbeat_at: number;
+  expires_at: number;
+}
+
 export function ensureLedgerColumn(db: DatabaseSync, table: string, column: string, definition: string): void {
   const cols = db
     .prepare(`PRAGMA table_info(${table})`)
@@ -384,6 +394,16 @@ export function initLedgerSchema(db: DatabaseSync): void {
       last_status TEXT,
       last_output TEXT,
       created_at INTEGER NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS daemon_leases (
+      lease_key TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      pid INTEGER NOT NULL,
+      host TEXT NOT NULL,
+      acquired_at INTEGER NOT NULL,
+      heartbeat_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL
     );
   `);
 

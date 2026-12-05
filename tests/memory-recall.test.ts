@@ -288,7 +288,7 @@ test("SuperBrain injects only pinned hot memories + cold key index and supports 
   const runtime = createKovraRuntime({
     repoPath: repoDir,
     dataDir,
-    drivers: [new MockDriver({ id: "codex", displayName: "Mock Codex" })],
+    drivers: [new MockDriver({ id: "codex", displayName: "Mock Codex", handler: () => [{ type: "completed", summary: "ok" }] })],
     brainCompleter: mockCompleter,
   });
 
@@ -354,7 +354,7 @@ test("Daemon HTTP /memory CRUD and /memory/recall endpoints work end-to-end", as
   const runtime = createKovraRuntime({
     repoPath: repoDir,
     dataDir,
-    drivers: [new MockDriver({ id: "codex", displayName: "Mock Codex" })],
+    drivers: [new MockDriver({ id: "codex", displayName: "Mock Codex", handler: () => [{ type: "completed", summary: "ok" }] })],
   });
   const server = new KovraDaemonServer(runtime, { host: "127.0.0.1", port: 0 });
   const { url } = await server.start();

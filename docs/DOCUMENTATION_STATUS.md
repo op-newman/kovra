@@ -1,15 +1,17 @@
 # 文档时效与历史材料
 
-更新：2026-12-01，代码基线 `fcf3e3e`。这里说明哪些文字仍可作为当前交接，哪些已经过期；旧数据保留，不将失败样例改写为通过。
+更新：2026-12-05，随 M1 内核里程碑一并提交至 `main`（前置提交 `6629da6`）。这里说明哪些文字仍可作为当前交接，哪些已经过期；旧数据保留，不将失败样例改写为通过。
 
 ## 当前入口
 
 | 文档 | 作用 |
 | --- | --- |
 | [README](../README.md) | 当前能力、启动方式和行为边界 |
-| [AGENTS.md](../AGENTS.md) | 开发 agent 接手约定 |
-| [HANDOFF.md](HANDOFF.md) | 修复状态、源码入口、九项功能进度和下一步 |
-| [VALIDATION.md](VALIDATION.md) | 当前全仓基线、失败样例、测试命令与覆盖限制 |
+| [AGENTS.md](../AGENTS.md) | 开发 agent 接手约定与不可退回红线 |
+| [HANDOFF.md](HANDOFF.md) | 最新进度、Code Review 结论、源码入口与 M2.1 接力入口 |
+| [KERNEL_ROADMAP.md](KERNEL_ROADMAP.md) | 已确认的 M1 → M4 多引擎编排内核功能演进计划 |
+| [VALIDATION.md](VALIDATION.md) | 当前全仓基线（Windows 160/165 0 fail）、历史 Linux 基线、失败样例与覆盖限制 |
+| [SUPER_AGENT_TODO.md](SUPER_AGENT_TODO.md) | 对标 DeepSeek Super-Agent 的 M4 长期能力设计草案（投机执行、线程直通、双向 IM） |
 
 这些文件随 Git 提交，其他 agent 拉取后可以直接阅读。行为变化时应同步更新，测试统计需要注明代码版本、环境和运行范围。
 
@@ -37,9 +39,9 @@
 
 - `dag-stability-20261201/stress/report.md`：固定 seed、可控 Worker 的 30 场景实测证据，不是真实模型压力验收。
 - `dag-round1/repair-mechanisms/mechanism-report.md`：当次修复后 53/53 检查的证据，不代表所有功能的全仓测试。
-- `monitor-handoff-round1/test-plan.md`：仍有效的待执行计划；48/48 只是包含多项功能的相关基线，第 4 项尚未完成专项验收。计划要点已完整写入 [HANDOFF.md](HANDOFF.md)。
+- `monitor-handoff-round1/test-plan.md`：计划中的 7 类受控故障矩阵已在 2026-12-05 M1.1 落地为永久套件 [watchdog-failover-matrix.test.ts](../tests/watchdog-failover-matrix.test.ts)（Windows 7/7 通过）；Linux 复跑与真实多引擎长跑仍待补齐。
 
-原始 JSON、日志和历史报告正文不改写。`live-2` 的 12/14 失败、当前 Apply-to-Local 失败及旧真实运行未定都必须保留。历史修复报告中的 75/76、108/109、138/139 是不同阶段的套件规模，不能当成今天的测试总数，也不能相加当成新增覆盖。
+原始 JSON、日志和历史报告正文不改写。`live-2` 的 12/14 失败、历史 `2026-12-01` Apply-to-Local 失败及旧真实运行未定都必须保留为历史记录。历史修复报告中的 75/76、108/109、138/139、140/141 是不同阶段的套件规模，不能当成今天的测试总数，也不能相加当成新增覆盖。
 
 ## 后续维护方式
 

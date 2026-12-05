@@ -5,6 +5,7 @@ import { dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   computeKovraMetrics,
+  DaemonLeaseConflictError,
   DagValidationError,
   DriverSelectionError,
   HookBlockedError,
@@ -21,6 +22,8 @@ import type { KovraRuntime } from "./config.ts";
 export interface DaemonServerOptions {
   host?: string;
   port?: number;
+  leaseTtlMs?: number;
+  enforceLease?: boolean;
 }
 
 const THIS_DIR = dirname(fileURLToPath(import.meta.url));
@@ -30,6 +33,13 @@ export class KovraDaemonServer {
   private readonly runtime: KovraRuntime;
   private readonly host: string;
   private readonly port: number;
+  private readonly leaseTtlMs: number;
+  private readonly enforceLease: boolean;
+  private readonly ownerId = `daemon_${randomUUID().slice(0, 10)}`;
+  private readonly leaseKey = "daemon:primary";
+  private leaseHeartbeat?: ReturnType<typeof setInterval>;
+  private leaseAcquired = false;
+  private leaseLost = false;
   private server?: Server;
   private readonly startedAt = Date.now();
   private readonly sseClients = new Set<ServerResponse>();
@@ -39,40 +49,115 @@ export class KovraDaemonServer {
     this.runtime = runtime;
     this.host = options.host ?? "127.0.0.1";
     this.port = options.port ?? 4318;
+    this.leaseTtlMs = Math.max(2000, Math.floor(options.leaseTtlMs ?? 15_000));
+    this.enforceLease = options.enforceLease !== false;
   }
 
   async start(): Promise<{ host: string; port: number; url: string }> {
-    // Reconcile any stale RUNNING / VERIFYING / HANDING_OFF tasks from a previous crash/stop,
-    // and prune orphaned leftover directories under `.kovra/worktrees/`.
-    this.runtime.ledger.reconcileStaleRuns();
-    await this.runtime.workspace.pruneOrphanWorktreeDirs?.(this.runtime.repoPath).catch(() => []);
-    await loadWorkspaceHooks(this.runtime.config.dataDir, this.runtime.orchestrator.hooks);
-    this.runtime.notifier.start();
-    this.runtime.eventEngine.start();
-
-    this.unsubscribeBus = this.runtime.bus.onAll((event) => {
-      this.broadcastSse(event);
-    });
-
-    this.server = createServer((req, res) => {
-      void this.handleRequest(req, res);
-    });
-
-    await new Promise<void>((resolvePromise, reject) => {
-      this.server!.once("error", reject);
-      this.server!.listen(this.port, this.host, () => {
-        this.server!.off("error", reject);
-        resolvePromise();
+    let confirmedDeadOwnerPid: number | undefined;
+    this.leaseLost = false;
+    if (this.enforceLease) {
+      const leaseRes = this.runtime.ledger.acquireDaemonLease({
+        leaseKey: this.leaseKey,
+        ownerId: this.ownerId,
+        ttlMs: this.leaseTtlMs,
       });
-    });
+      if (!leaseRes.acquired) {
+        throw new DaemonLeaseConflictError(leaseRes.conflict ?? leaseRes.lease);
+      }
+      this.leaseAcquired = true;
+      if (leaseRes.replacedOwnerReason === "dead_local_pid") {
+        confirmedDeadOwnerPid = leaseRes.replacedDeadOwner?.pid;
+      }
+      const renewIntervalMs = Math.max(500, Math.floor(this.leaseTtlMs / 3));
+      this.leaseHeartbeat = setInterval(() => {
+        try {
+          const renewed = this.runtime.ledger.renewDaemonLease(this.leaseKey, this.ownerId, this.leaseTtlMs);
+          if (!renewed && !this.leaseLost) {
+            this.leaseLost = true;
+            this.leaseAcquired = false;
+            if (this.leaseHeartbeat) {
+              clearInterval(this.leaseHeartbeat);
+              this.leaseHeartbeat = undefined;
+            }
+            const currentLease = this.runtime.ledger.getDaemonLease(this.leaseKey);
+            this.runtime.bus.emit({
+              type: "daemon.lease_lost",
+              timestamp: Date.now(),
+              data: {
+                leaseKey: this.leaseKey,
+                ownerId: this.ownerId,
+                currentOwnerId: currentLease?.ownerId ?? null,
+                currentPid: currentLease?.pid ?? null,
+              },
+            });
+          }
+        } catch {
+          // Ledger may already be closing during shutdown.
+        }
+      }, renewIntervalMs);
+      this.leaseHeartbeat.unref?.();
+    }
 
-    const address = this.server.address();
-    const actualPort = typeof address === "object" && address ? address.port : this.port;
-    return {
-      host: this.host,
-      port: actualPort,
-      url: `http://${this.host}:${actualPort}`,
-    };
+    try {
+      // Reconcile any stale RUNNING / VERIFYING / HANDING_OFF tasks from a previous crash/stop,
+      // and reconcile orphaned STOPPING tasks ONLY when the previous local daemon owner PID is confirmed dead.
+      this.runtime.ledger.reconcileStaleRuns(
+        confirmedDeadOwnerPid !== undefined
+          ? `Interrupted by dead daemon owner (pid=${confirmedDeadOwnerPid})`
+          : "Interrupted by previous daemon stop/restart",
+        {
+          includeStopping: confirmedDeadOwnerPid !== undefined,
+          deadOwnerPid: confirmedDeadOwnerPid,
+        },
+      );
+      await this.runtime.workspace.pruneOrphanWorktreeDirs?.(this.runtime.repoPath).catch(() => []);
+      await loadWorkspaceHooks(this.runtime.config.dataDir, this.runtime.orchestrator.hooks);
+      this.runtime.notifier.start();
+      this.runtime.eventEngine.start();
+
+      this.unsubscribeBus = this.runtime.bus.onAll((event) => {
+        this.broadcastSse(event);
+      });
+
+      this.server = createServer((req, res) => {
+        void this.handleRequest(req, res);
+      });
+
+      await new Promise<void>((resolvePromise, reject) => {
+        this.server!.once("error", reject);
+        this.server!.listen(this.port, this.host, () => {
+          this.server!.off("error", reject);
+          resolvePromise();
+        });
+      });
+
+      const address = this.server.address();
+      const actualPort = typeof address === "object" && address ? address.port : this.port;
+      return {
+        host: this.host,
+        port: actualPort,
+        url: `http://${this.host}:${actualPort}`,
+      };
+    } catch (err) {
+      this.releaseLease();
+      throw err;
+    }
+  }
+
+  private releaseLease(): void {
+    if (this.leaseHeartbeat) {
+      clearInterval(this.leaseHeartbeat);
+      this.leaseHeartbeat = undefined;
+    }
+    if (this.leaseAcquired) {
+      this.leaseAcquired = false;
+      try {
+        this.runtime.ledger.releaseDaemonLease(this.leaseKey, this.ownerId);
+      } catch {
+        // Ledger may already be closed.
+      }
+    }
   }
 
   async stop(): Promise<void> {
@@ -83,11 +168,13 @@ export class KovraDaemonServer {
       client.end();
     }
     this.sseClients.clear();
-    if (!this.server) return;
-    await new Promise<void>((resolvePromise) => {
-      this.server!.close(() => resolvePromise());
-    });
-    this.server = undefined;
+    if (this.server) {
+      await new Promise<void>((resolvePromise) => {
+        this.server!.close(() => resolvePromise());
+      });
+      this.server = undefined;
+    }
+    this.releaseLease();
   }
 
   private broadcastSse(event: KovraSystemEvent): void {
@@ -137,13 +224,15 @@ export class KovraDaemonServer {
 
       if (method === "GET" && path === "/health") {
         sendJson(res, 200, {
-          ok: true,
+          ok: !this.leaseLost,
           service: "kovra-daemon",
           version: "0.2.0",
           uptimeMs: Date.now() - this.startedAt,
           repoPath: this.runtime.repoPath,
           dataDir: this.runtime.config.dataDir,
           brain: this.runtime.brain.getConfigSummary(),
+          lease: this.runtime.ledger.getDaemonLease(this.leaseKey) ?? null,
+          leaseLost: this.leaseLost,
         });
         return;
       }
@@ -746,6 +835,82 @@ export class KovraDaemonServer {
           return;
         }
         sendJson(res, 200, { ok: true, result, task });
+        return;
+      }
+
+      const resumeMatch = /^\/tasks\/([^/]+)\/resume$/.exec(path);
+      if (method === "POST" && resumeMatch) {
+        const taskId = decodeURIComponent(resumeMatch[1]);
+        const body = await readJsonBody(req);
+        const existing = this.runtime.ledger.getTask(taskId);
+        if (!existing) {
+          sendJson(res, 404, { error: `Task not found: ${taskId}` });
+          return;
+        }
+        if (existing.status === "DONE") {
+          sendJson(res, 409, { error: `Task ${taskId} is already DONE and cannot be resumed.` });
+          return;
+        }
+        const activeTaskIds = this.runtime.orchestrator.getActiveTaskIds();
+        if (existing.status === "STOPPING") {
+          const isLive = activeTaskIds.includes(taskId);
+          if (isLive || body.forceRecoverStopping !== true) {
+            sendJson(res, 409, {
+              error: isLive
+                ? `Task ${taskId} is actively stopping; wait for exit confirmation before resuming.`
+                : `Task ${taskId} is in STOPPING without a live handle; pass forceRecoverStopping=true to explicitly recover and resume.`,
+            });
+            return;
+          }
+          this.runtime.ledger.recoverOrphanedStoppingTask(
+            taskId,
+            "Explicitly recovered orphaned STOPPING task before resume",
+          );
+        }
+
+        const children = this.runtime.ledger.listChildTasks(taskId);
+        if (children.length > 0) {
+          if (body.forceRecoverStopping === true) {
+            for (const child of children) {
+              if (child.status === "STOPPING" && !activeTaskIds.includes(child.id)) {
+                this.runtime.ledger.recoverOrphanedStoppingTask(
+                  child.id,
+                  "Explicitly recovered orphaned STOPPING DAG child before parent resume",
+                );
+              }
+            }
+          }
+          if (body.async === true) {
+            if (this.runtime.orchestrator.dag.isDagActive(taskId)) {
+              sendJson(res, 409, { error: `DAG ${taskId} is already running.` });
+              return;
+            }
+            this.runtime.orchestrator.assertTaskAvailable(taskId);
+            void this.runtime.orchestrator.runTaskDag(taskId).catch(() => {});
+            sendJson(res, 202, { ok: true, taskId, resumed: "dag", async: true });
+            return;
+          }
+          const dagResult = await this.runtime.orchestrator.runTaskDag(taskId);
+          sendJson(res, 200, { ok: dagResult.ok, taskId, resumed: "dag", result: dagResult });
+          return;
+        }
+
+        const driverId = typeof body.driverId === "string" && body.driverId ? body.driverId : undefined;
+        const role = (typeof body.role === "string" ? body.role : undefined) as AgentRole | undefined;
+        const instruction =
+          typeof body.instruction === "string" && body.instruction.trim()
+            ? body.instruction.trim()
+            : "Resume the interrupted task from the current workspace state and ledger history.";
+        if (body.async === true) {
+          this.runtime.orchestrator.assertTaskAvailable(taskId);
+          void this.runtime.orchestrator
+            .dispatch(taskId, { driverId, role, instruction })
+            .catch(() => {});
+          sendJson(res, 202, { ok: true, taskId, resumed: "task", async: true });
+          return;
+        }
+        const task = await this.runtime.orchestrator.dispatch(taskId, { driverId, role, instruction });
+        sendJson(res, 200, { ok: true, taskId, resumed: "task", task });
         return;
       }
 

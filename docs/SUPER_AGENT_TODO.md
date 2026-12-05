@@ -1,7 +1,7 @@
 # Super-Agent 演进待办（对标 DeepSeek 构想）
 
-更新：2026-12-02  
-状态：**待办草案（后续讨论与排期）**
+更新：2026-12-05（已整合进 [KERNEL_ROADMAP.md](KERNEL_ROADMAP.md)；TODO-5 中租约锁与重启恢复已在 M1.3 完成，其余并入 M2/M4）
+状态：**M4 长期设计草案**
 
 本文记录 Kovra 对标 DeepSeek Super-Agent 构想（`DeepSeek Harness` / 打破“人类注意力瓶颈与会话牢笼”）后的能力盘点与待办事项，重点沉淀 **静默投机执行** 与 **线程直通** 的核心设计思路，供后续评审和拆解实施。
 
@@ -88,9 +88,9 @@
 
 ---
 
-### [ ] TODO-5：工程与实测遗留小债（顺手收口）
+### [~] TODO-5：工程与实测遗留小债（M1.3 已收口两项，其余并入 M2）
 
-- [ ] **手动复验转正**：当 `FAILED` 任务（且已有产出 commit/diff）经 `verify_task` 手动验证通过后，自动或允许流转为 `READY_FOR_HUMAN`，使 Web UI 能正常展示一键合并按钮。
-- [ ] **多 Daemon 防冲突租约**：为 `.kovra/kovra.db` 增加进程租约锁，避免同仓库误启多个 Daemon 争抢调度。
-- [ ] **崩溃/重启后的任务恢复体验**：为重启残留的 `STOPPING` / 中断任务提供显式恢复或一键续跑入口。
-- [ ] **本地驱动健康预检**：避免无效 API Key 的驱动（如当前本机失效的 `dsh`）在每次派单前白白等待 30 秒超时再切换备用引擎，可在健康检查失败后进入冷却窗口。
+- [ ] **手动复验转正**（已排入 [KERNEL_ROADMAP.md M2.3](KERNEL_ROADMAP.md#m23-实现--客观验证--异构交叉审查--自动返修交付流水线--evidence-bundle)）：当 `FAILED` 任务（且已有产出 commit/diff）经 `verify_task` 手动验证通过后，自动或允许流转为 `READY_FOR_HUMAN`，使 UI 能正常展示一键合并按钮。
+- [x] **多 Daemon 防冲突租约**（已于 2026-12-05 M1.3 完成）：为 `.kovra/kovra.db` 增加 `daemon_leases` 进程租约锁、心跳续租与丢租告警，见 [lease-and-recovery.test.ts](../tests/lease-and-recovery.test.ts)。
+- [x] **崩溃/重启后的任务恢复体验**（已于 2026-12-05 M1.3 完成）：本机死进程接管自动收口孤立任务，新增 `POST /tasks/:id/resume` 与显式 `forceRecoverStopping` 保护。
+- [ ] **本地驱动健康预检**（已排入 [KERNEL_ROADMAP.md M2.2](KERNEL_ROADMAP.md#m22-真实驱动健康熔断--实测指标路由替换固定评分)）：避免无效 API Key 的驱动（如本机 401 的 `dsh`）在每次派单前白耗超时，401/403 立即进入长冷却并提供 `reset-cooldown`。

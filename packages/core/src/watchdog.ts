@@ -38,6 +38,30 @@ export function isQuotaErrorMessage(message: string): boolean {
   return QUOTA_PATTERNS.some((pattern) => pattern.test(message));
 }
 
+export function parseRetryAfterSec(message: string): number | undefined {
+  const msMatch = /retry[\s_-]?(?:after|delay)[\s_:-]*ms[\s:=]+(\d+)/i.exec(message);
+  if (msMatch) {
+    const ms = Number(msMatch[1]);
+    if (Number.isFinite(ms) && ms > 0) return Math.ceil(ms / 1000);
+  }
+  const secMatch =
+    /(?:retry[\s_-]?after|try\s+again\s+in|wait\s+for)[\s:=~]*(\d+)\s*(ms|milliseconds?|s|sec|secs|seconds?|m|min|mins|minutes?)?/i.exec(
+      message,
+    );
+  if (!secMatch) return undefined;
+  const value = Number(secMatch[1]);
+  if (!Number.isFinite(value) || value <= 0) return undefined;
+  const unit = (secMatch[2] ?? "s").toLowerCase();
+  if (unit.startsWith("ms") || unit.startsWith("millisecond")) return Math.ceil(value / 1000);
+  if (unit.startsWith("m")) return value * 60;
+  return value;
+}
+
+function headTailSignature(value: string, headLen: number, tailLen: number): string {
+  if (value.length <= headLen + tailLen) return value;
+  return `${value.slice(0, headLen)}…[${value.length}]…${value.slice(-tailLen)}`;
+}
+
 /**
  * Cross-run workspace oscillation detector powered by hidden-ref Git tree SHAs.
  * Detects:
@@ -101,21 +125,23 @@ export class RunWatchdog {
     this.touch();
 
     if (event.type === "quota_error") {
+      const retryAfterSec = event.retryAfterSec ?? parseRetryAfterSec(event.rawMessage);
       return {
         action: "failover",
-        reason: event.retryAfterSec ? "RATE_LIMITED" : "QUOTA_EXHAUSTED",
+        reason: retryAfterSec ? "RATE_LIMITED" : "QUOTA_EXHAUSTED",
         detail: event.rawMessage,
-        cooldownSec: event.retryAfterSec ?? this.config.defaultCooldownSec,
+        cooldownSec: retryAfterSec ?? this.config.defaultCooldownSec,
       };
     }
 
     if (event.type === "error") {
       if (isQuotaErrorMessage(event.message)) {
+        const retryAfterSec = parseRetryAfterSec(event.message);
         return {
           action: "failover",
-          reason: "QUOTA_EXHAUSTED",
+          reason: retryAfterSec ? "RATE_LIMITED" : "QUOTA_EXHAUSTED",
           detail: event.message,
-          cooldownSec: this.config.defaultCooldownSec,
+          cooldownSec: retryAfterSec ?? this.config.defaultCooldownSec,
         };
       }
       if (event.fatal) {
@@ -130,7 +156,7 @@ export class RunWatchdog {
 
     if (event.type === "tool_call") {
       this.consecutiveMonologues = 0;
-      const argsStr = safeStringify(event.args).slice(0, 180);
+      const argsStr = headTailSignature(safeStringify(event.args), 300, 300);
       this.lastToolCallSig = `${event.tool}:${argsStr}`;
     }
 
@@ -139,7 +165,7 @@ export class RunWatchdog {
 
       // 1. Repeated identical failing tool call loop
       if (!event.ok) {
-        const signature = `${event.tool}:${event.outputSnippet.slice(0, 120)}`;
+        const signature = `${event.tool}:${headTailSignature(event.outputSnippet, 140, 120)}`;
         const count = (this.failureCounts.get(signature) ?? 0) + 1;
         this.failureCounts.set(signature, count);
         if (count >= this.config.loopThreshold) {
@@ -153,7 +179,8 @@ export class RunWatchdog {
       }
 
       // 2. Action-Observation stagnation loop (even when tool returns ok=true, e.g. repeating identical `ls`/`grep`)
-      const cycleSig = `${this.lastToolCallSig || event.tool}=>${event.ok ? "ok" : "err"}:${event.outputSnippet.slice(0, 140)}`;
+      const outSig = headTailSignature(event.outputSnippet, 140, 140);
+      const cycleSig = `${this.lastToolCallSig || event.tool}=>${event.ok ? "ok" : "err"}:${outSig}`;
       if (cycleSig === this.lastCycleSig) {
         this.consecutiveCycleCount += 1;
       } else {

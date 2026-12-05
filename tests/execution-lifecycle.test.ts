@@ -14,13 +14,16 @@ function deferred<T = void>() {
   return { promise, resolve };
 }
 
+const WIN_TIMEOUT_SCALE = process.platform === "win32" ? 6 : 1;
+
 async function within<T>(promise: Promise<T>, message: string, ms = 4000): Promise<T> {
+  const effectiveMs = ms * WIN_TIMEOUT_SCALE;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
       promise,
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(message)), ms);
+        timer = setTimeout(() => reject(new Error(message)), effectiveMs);
       }),
     ]);
   } finally {
@@ -99,7 +102,7 @@ function isBusy(error: unknown): boolean {
     (error.name === "TaskBusyError" || /busy|already|active|in progress/i.test(error.message));
 }
 
-test("execution lease rejects duplicate runTask and dispatch before async hooks finish", { timeout: 15_000 }, async (t) => {
+test("execution lease rejects duplicate runTask and dispatch before async hooks finish", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   let starts = 0;
   const driver = controlledDriver(async function* () {
     starts += 1;
@@ -130,7 +133,7 @@ test("execution lease rejects duplicate runTask and dispatch before async hooks 
   assert.equal(runtime.ledger.getTask(task.id)!.runs.length, 1);
 });
 
-test("continuation dispatch owns the execution before snapshot and handoff preparation", { timeout: 15_000 }, async (t) => {
+test("continuation dispatch owns the execution before snapshot and handoff preparation", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   let starts = 0;
   const driver = controlledDriver(async function* () {
     starts += 1;
@@ -159,7 +162,7 @@ test("continuation dispatch owns the execution before snapshot and handoff prepa
   assert.equal(starts, 2);
 });
 
-test("cancel keeps an uncooperative worker STOPPING and fences its late completion before restart", { timeout: 15_000 }, async (t) => {
+test("cancel keeps an uncooperative worker STOPPING and fences its late completion before restart", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const entered = deferred<WorkerRunInput>();
   const release = deferred();
   let starts = 0;
@@ -207,7 +210,7 @@ test("cancel keeps an uncooperative worker STOPPING and fences its late completi
   }
 });
 
-test("cancelling lazy worktree preparation prevents the first worker from starting", { timeout: 15_000 }, async (t) => {
+test("cancelling lazy worktree preparation prevents the first worker from starting", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   let starts = 0;
   const { runtime, repoPath, gate, track } = fixture(t, controlledDriver(async function* () {
     starts += 1;
@@ -232,7 +235,7 @@ test("cancelling lazy worktree preparation prevents the first worker from starti
   assert.equal(runtime.ledger.getTask(task.id)!.runs.length, 0);
 });
 
-test("cancelling a task waiting for the local write lock never starts its worker", { timeout: 15_000 }, async (t) => {
+test("cancelling a task waiting for the local write lock never starts its worker", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const entered = deferred();
   const release = deferred();
   let starts = 0;
@@ -260,7 +263,7 @@ test("cancelling a task waiting for the local write lock never starts its worker
   }
 });
 
-test("verification shares cancellation and cannot trigger a fix retry after cancellation", { timeout: 15_000 }, async (t) => {
+test("verification shares cancellation and cannot trigger a fix retry after cancellation", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   let starts = 0;
   const { runtime, repoPath, gate, track } = fixture(t, controlledDriver(async function* () {
     starts += 1;
@@ -290,7 +293,7 @@ test("verification shares cancellation and cannot trigger a fix retry after canc
   assert.equal(verifications, 1);
 });
 
-test("cancellation during an afterRun hook cannot start automatic verification", { timeout: 15_000 }, async (t) => {
+test("cancellation during an afterRun hook cannot start automatic verification", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const { runtime, repoPath, gate, track } = fixture(t, controlledDriver(async function* () {
     yield { type: "completed", summary: "Worker finished before cancellation." };
   }), { configOverrides: { autoVerify: true } });
@@ -323,7 +326,7 @@ test("cancellation during an afterRun hook cannot start automatic verification",
   assert.equal(verifications, 0);
 });
 
-test("cancellation while a failover handoff compiles prevents replacement dispatch", { timeout: 15_000 }, async (t) => {
+test("cancellation while a failover handoff compiles prevents replacement dispatch", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   let starts = 0;
   const { runtime, repoPath, gate, track } = fixture(t, controlledDriver(async function* () {
     starts += 1;
@@ -347,7 +350,7 @@ test("cancellation while a failover handoff compiles prevents replacement dispat
   assert.equal(starts, 1);
 });
 
-test("direct HTTP cancellation bypasses a blocked Brain turn without pretending the worker exited", { timeout: 15_000 }, async (t) => {
+test("direct HTTP cancellation bypasses a blocked Brain turn without pretending the worker exited", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const workerEntered = deferred<WorkerRunInput>();
   const workerRelease = deferred();
   const brainEntered = deferred();
@@ -394,7 +397,7 @@ test("direct HTTP cancellation bypasses a blocked Brain turn without pretending 
   assert.equal(runtime.ledger.getTask(task.id)!.status, "CANCELLED");
 });
 
-test("cancelAll still signals every task when a driver interrupt rejects", { timeout: 15_000 }, async (t) => {
+test("cancelAll still signals every task when a driver interrupt rejects", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const inputs = new Map<string, WorkerRunInput>();
   const entered = deferred();
   const release = deferred();
@@ -428,7 +431,7 @@ test("cancelAll still signals every task when a driver interrupt rejects", { tim
   }
 });
 
-test("parent cancellation reaches all DAG children even if the first interrupt fails", { timeout: 15_000 }, async (t) => {
+test("parent cancellation reaches all DAG children even if the first interrupt fails", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const inputs = new Map<string, WorkerRunInput>();
   const entered = deferred();
   const release = deferred();
@@ -461,7 +464,7 @@ test("parent cancellation reaches all DAG children even if the first interrupt f
   }
 });
 
-test("cancelling runTaskDag while lazy preparation is blocked never starts the child", { timeout: 15_000 }, async (t) => {
+test("cancelling runTaskDag while lazy preparation is blocked never starts the child", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   let starts = 0;
   const { runtime, repoPath, gate, track } = fixture(t, controlledDriver(async function* () {
     starts += 1;
@@ -503,7 +506,7 @@ test("cancelling runTaskDag while lazy preparation is blocked never starts the c
   assert.equal(runtime.ledger.getTask(dag.parentTask.id)!.status, "CANCELLED");
 });
 
-test("cancelling the first pipeline stage prevents all later stages", { timeout: 15_000 }, async (t) => {
+test("cancelling the first pipeline stage prevents all later stages", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const entered = deferred<WorkerRunInput>();
   const release = deferred();
   let starts = 0;
@@ -530,7 +533,7 @@ test("cancelling the first pipeline stage prevents all later stages", { timeout:
 });
 
 for (const actionName of ["dispatch", "finish"] as const) {
-  test(`Router rejects a late ${actionName} decision after cancellation`, { timeout: 15_000 }, async (t) => {
+  test(`Router rejects a late ${actionName} decision after cancellation`, { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
     let starts = 0;
     const { runtime, repoPath, gate, track } = fixture(t, controlledDriver(async function* () {
       starts += 1;
@@ -562,7 +565,7 @@ for (const actionName of ["dispatch", "finish"] as const) {
   });
 }
 
-test("repeated cancel cannot confirm an ownerless persisted STOPPING task has exited", { timeout: 15_000 }, async (t) => {
+test("repeated cancel cannot confirm an ownerless persisted STOPPING task has exited", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const { runtime, repoPath } = fixture(t, controlledDriver(async function* () {
     yield { type: "completed", summary: "Must not launch while termination is unconfirmed." };
   }));
@@ -579,7 +582,7 @@ test("repeated cancel cannot confirm an ownerless persisted STOPPING task has ex
 for (const cancelWhileWaiting of [false, true]) {
   test(cancelWhileWaiting
     ? "explicit cancel during a pending handoff prevents its replacement worker"
-    : "a running-task handoff waits for the old execution to exit before replacement", { timeout: 15_000 }, async (t) => {
+    : "a running-task handoff waits for the old execution to exit before replacement", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
     const entered = deferred<WorkerRunInput>();
     const interrupted = deferred();
     const release = deferred();
@@ -626,7 +629,7 @@ for (const cancelWhileWaiting of [false, true]) {
   });
 }
 
-test("a Brain tool decision returned after UI cancellation cannot revive the cancelled task", { timeout: 15_000 }, async (t) => {
+test("a Brain tool decision returned after UI cancellation cannot revive the cancelled task", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const brainEntered = deferred();
   const brainRelease = deferred();
   let taskId = "";
@@ -683,7 +686,7 @@ test("a Brain tool decision returned after UI cancellation cannot revive the can
   }
 });
 
-test("asynchronous HTTP dispatch rejects a busy task instead of acknowledging a second writer", { timeout: 15_000 }, async (t) => {
+test("asynchronous HTTP dispatch rejects a busy task instead of acknowledging a second writer", { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
   const entered = deferred();
   const release = deferred();
   let starts = 0;
@@ -715,7 +718,7 @@ test("asynchronous HTTP dispatch rejects a busy task instead of acknowledging a 
 });
 
 for (const phase of ["old-brain-turn", "new-task-created"] as const) {
-  test(`stop fences create-and-dispatch at ${phase}`, { timeout: 15_000 }, async (t) => {
+  test(`stop fences create-and-dispatch at ${phase}`, { timeout: 15_000 * WIN_TIMEOUT_SCALE }, async (t) => {
     const entered = deferred();
     const release = deferred();
     let calls = 0;

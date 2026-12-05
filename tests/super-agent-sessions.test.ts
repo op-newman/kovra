@@ -162,6 +162,7 @@ test("multi-session Super Brain isolates conversations, respects project scope, 
     if (last?.role === "user" && String(last.content).includes("模糊派单") && tools.length > 0) {
       return {
         model: "mock-brain",
+        finishReason: "tool_calls",
         message: {
           role: "assistant",
           content: null,
@@ -183,6 +184,7 @@ test("multi-session Super Brain isolates conversations, respects project scope, 
     if (last?.role === "user" && String(last.content).includes("在 beta 改接口") && tools.length > 0) {
       return {
         model: "mock-brain",
+        finishReason: "tool_calls",
         message: {
           role: "assistant",
           content: null,
@@ -203,12 +205,14 @@ test("multi-session Super Brain isolates conversations, respects project scope, 
     if (last?.role === "tool") {
       return {
         model: "mock-brain",
+        finishReason: "stop",
         message: { role: "assistant", content: `Tool result acknowledged: ${String(last.content).slice(0, 160)}` },
       };
     }
 
     return {
       model: "mock-brain",
+      finishReason: "stop",
       message: { role: "assistant", content: `Reply for: ${String(last?.content ?? "").slice(0, 80)}` },
     };
   };
@@ -286,7 +290,7 @@ test("multi-session Super Brain isolates conversations, respects project scope, 
     assert.ok(runtime.brain.getSession(sessionB.id).unreadCount >= 1);
   } finally {
     runtime.close();
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -305,6 +309,7 @@ test("daemon HTTP endpoints manage multi-project registry and multi-session Brai
     drivers: [new MockDriver({ id: "codex", handler: () => [{ type: "completed", summary: "ok" }] })],
     brainCompleter: async ({ messages }) => ({
       model: "mock-brain",
+      finishReason: "stop",
       message: { role: "assistant", content: `Echo: ${String(messages[messages.length - 1]?.content ?? "")}` },
     }),
     configOverrides: {
@@ -393,7 +398,7 @@ test("daemon HTTP endpoints manage multi-project registry and multi-session Brai
   } finally {
     await server.stop();
     runtime.close();
-    rmSync(root, { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -476,6 +481,6 @@ test("research task with explicit verifyCommand auto-isolates on detached worktr
     assert.equal(verEvents.length, 1);
   } finally {
     runtime.close();
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

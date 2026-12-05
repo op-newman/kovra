@@ -67,6 +67,10 @@ test("diamond Task DAG runs roots in parallel, lazily provisions downstream work
   let sawUpstreamContextInC = false;
   let peakParallel = 0;
   let currentRunning = 0;
+  let releaseRoots!: () => void;
+  const bothRootsEntered = new Promise<void>((resolve) => {
+    releaseRoots = resolve;
+  });
 
   try {
     const worker = new MockDriver({
@@ -77,6 +81,7 @@ test("diamond Task DAG runs roots in parallel, lazily provisions downstream work
       handler: async function* (input) {
         currentRunning += 1;
         peakParallel = Math.max(peakParallel, currentRunning);
+        if (currentRunning >= 2) releaseRoots();
         try {
           yield { type: "session_started", externalSessionId: `dag-${input.runId}` };
           if (input.prompt.includes("Combine moduleA and moduleB into combined.mjs")) {
@@ -92,7 +97,7 @@ test("diamond Task DAG runs roots in parallel, lazily provisions downstream work
             );
             yield { type: "completed", summary: "Created combined.mjs using moduleA and moduleB." };
           } else if (input.prompt.includes("Create moduleA.mjs")) {
-            await sleep(900);
+            await Promise.race([bothRootsEntered, sleep(process.platform === "win32" ? 15000 : 3000)]);
             writeFileSync(
               join(input.worktreePath, "moduleA.mjs"),
               `export function getA() { return "A_OK"; }\n`,
@@ -103,7 +108,7 @@ test("diamond Task DAG runs roots in parallel, lazily provisions downstream work
               summary: "Created moduleA.mjs. [KOVRA_DECISION: Export getA() as named ESM function]",
             };
           } else if (input.prompt.includes("Create moduleB.mjs")) {
-            await sleep(900);
+            await Promise.race([bothRootsEntered, sleep(process.platform === "win32" ? 15000 : 3000)]);
             writeFileSync(
               join(input.worktreePath, "moduleB.mjs"),
               `export function getB() { return "B_OK"; }\n`,
@@ -262,6 +267,10 @@ test("Task DAG enforces maxParallel concurrency cap across 4 root nodes", async 
   const dataDir = join(repoDir, ".kovra");
   let active = 0;
   let maxObserved = 0;
+  let releaseFirstPair!: () => void;
+  const firstPairEntered = new Promise<void>((resolve) => {
+    releaseFirstPair = resolve;
+  });
 
   try {
     const worker = new MockDriver({
@@ -272,9 +281,11 @@ test("Task DAG enforces maxParallel concurrency cap across 4 root nodes", async 
       handler: async function* (input) {
         active += 1;
         maxObserved = Math.max(maxObserved, active);
+        if (active >= 2) releaseFirstPair();
         try {
           yield { type: "session_started" };
-          await sleep(900);
+          await Promise.race([firstPairEntered, sleep(process.platform === "win32" ? 15000 : 3000)]);
+          await sleep(150);
           const m = /file_(\d+)\.txt/.exec(input.prompt);
           const idx = m ? m[1] : input.taskId;
           writeFileSync(join(input.worktreePath, `file_${idx}.txt`), `ok ${idx}\n`, "utf8");

@@ -38,7 +38,13 @@ import type {
   WorkspaceAdapter,
   WorkspaceMode,
 } from "./types.ts";
-import { detectWorkspaceOscillation, isQuotaErrorMessage, RunWatchdog } from "./watchdog.ts";
+import {
+  detectWorkspaceOscillation,
+  isQuotaErrorMessage,
+  parseRetryAfterSec,
+  RunWatchdog,
+  type WatchdogVerdict,
+} from "./watchdog.ts";
 import { runPeerConsultation } from "./peer-consultant.ts";
 
 export interface CreateTaskInput {
@@ -786,8 +792,7 @@ export class KovraOrchestrator {
         if (
           !options.skipAutoVerify &&
           this.config.autoVerify &&
-          task.verifyCommand &&
-          effectivePermissionMode !== "read-only"
+          task.verifyCommand
         ) {
           execution.phase = "verification";
           this.transitionTaskStatus(taskId, "VERIFYING", null, null);
@@ -928,14 +933,18 @@ export class KovraOrchestrator {
       }
 
       if (outcome.kind === "failover") {
+        this.assertExecutionCurrent(execution);
         failoverCount += 1;
         excludedDrivers.add(driver.profile.id);
 
         const isQuotaReason =
           outcome.reason === "QUOTA_EXHAUSTED" || outcome.reason === "RATE_LIMITED";
-        const effectiveCooldownSec = isQuotaReason
-          ? Math.max(outcome.cooldownSec ?? 0, this.config.watchdog.defaultCooldownSec)
-          : (outcome.cooldownSec ?? 0);
+        const effectiveCooldownSec =
+          outcome.cooldownSec !== undefined
+            ? outcome.cooldownSec
+            : isQuotaReason
+              ? this.config.watchdog.defaultCooldownSec
+              : 0;
 
         if (effectiveCooldownSec > 0) {
           const cd = this.ledger.setDriverCooldown(
@@ -953,12 +962,13 @@ export class KovraOrchestrator {
         }
 
         if (failoverCount > maxFailovers) {
-          this.transitionTaskStatus(taskId, "FAILED", null, null);
+          this.assertExecutionCurrent(execution);
           throw new Error(
             `Exceeded max failovers (${maxFailovers}) on task ${taskId}. Last failure (${driver.profile.id}): ${outcome.detail ?? outcome.reason}`,
           );
         }
 
+        this.assertExecutionCurrent(execution);
         this.transitionTaskStatus(taskId, "HANDING_OFF", null, null);
 
         const snapshot = await this.workspace.captureSnapshot(task.worktreePath, task.branchName);
@@ -1754,14 +1764,30 @@ export class KovraOrchestrator {
       this.requestRunInterrupt(active);
     };
     params.execution.controller.signal.addEventListener("abort", onCancel, { once: true });
+    let runFinishedEmitted = false;
+    const emitRunFinished = (summary?: string) => {
+      if (runFinishedEmitted) return;
+      runFinishedEmitted = true;
+      this.bus.emit({
+        type: "run.finished",
+        taskId: params.task.id,
+        runId,
+        driverId: params.driver.profile.id,
+        timestamp: run.endedAt ?? Date.now(),
+        data: {
+          status: run.status,
+          summary: summary ?? run.summary ?? run.errorMessage,
+          ...(run.checkpointRef ? { checkpointRef: run.checkpointRef } : {}),
+        },
+      });
+    };
+
     const finishInterrupted = (): { kind: "cancelled" | "aborted"; run: RunRecord; detail: string } => {
       run.status = "INTERRUPTED";
       run.endedAt = Date.now();
       run.errorMessage = params.execution.cancelReason ?? "Interrupted by orchestrator";
       this.ledger.updateRun(run);
-      this.bus.emit({ type: "run.finished", taskId: params.task.id, runId,
-        driverId: params.driver.profile.id, timestamp: run.endedAt,
-        data: { status: run.status, summary: run.errorMessage } });
+      emitRunFinished(run.errorMessage);
       return { kind: params.execution.cancelReason !== undefined ? "cancelled" : "aborted", run, detail: run.errorMessage };
     };
 
@@ -1779,13 +1805,108 @@ export class KovraOrchestrator {
 
     const watchdog = new RunWatchdog(this.config.watchdog);
     let stalled = false;
-    const stallTimer = setInterval(() => {
-      if (watchdog.isStalled()) {
-        stalled = true;
-        controller.abort();
-        this.requestRunInterrupt(active);
+    let pendingVerdict: WatchdogVerdict | undefined;
+    let sawCompletedEvent = false;
+    const stallCheckIntervalMs = Math.min(5000, Math.max(50, Math.floor(this.config.watchdog.stallTimeoutMs / 4)));
+    let stallTimer: ReturnType<typeof setInterval> | undefined;
+    const stopStallTimer = () => {
+      if (stallTimer) {
+        clearInterval(stallTimer);
+        stallTimer = undefined;
       }
-    }, Math.min(5000, Math.max(500, Math.floor(this.config.watchdog.stallTimeoutMs / 4))));
+    };
+
+    const settlePendingVerdict = async (verdict: WatchdogVerdict) => {
+      if (params.execution.cancelReason !== undefined) return finishInterrupted();
+      run.endedAt = Date.now();
+      run.errorMessage = verdict.detail;
+      if (verdict.action === "failover") {
+        run.status =
+          verdict.reason === "QUOTA_EXHAUSTED" || verdict.reason === "RATE_LIMITED"
+            ? "FAILED_QUOTA"
+            : verdict.reason === "LOOP_STUCK"
+              ? "FAILED_LOOP"
+              : "FAILED_ERROR";
+        await this.capturePostRunCheckpoint(params.task, run);
+        if (params.execution.cancelReason !== undefined) return finishInterrupted();
+        this.ledger.updateRun(run);
+
+        this.bus.emit({
+          type: "watchdog.alert",
+          taskId: params.task.id,
+          runId,
+          driverId: params.driver.profile.id,
+          timestamp: run.endedAt,
+          data: { action: "failover", reason: verdict.reason, detail: verdict.detail },
+        });
+        emitRunFinished(verdict.detail);
+        await this.hooks.runOnWatchdogAlert({
+          taskId: params.task.id,
+          runId,
+          driverId: params.driver.profile.id,
+          reason: verdict.reason ?? "ERROR_RECOVERY",
+          detail: verdict.detail,
+        });
+        if (params.execution.cancelReason !== undefined) return finishInterrupted();
+
+        return {
+          kind: "failover" as const,
+          run,
+          reason: verdict.reason ?? ("ERROR_RECOVERY" as HandoffReason),
+          detail: verdict.detail,
+          cooldownSec: verdict.cooldownSec,
+        };
+      }
+
+      run.status = "FAILED_ERROR";
+      await this.capturePostRunCheckpoint(params.task, run);
+      if (params.execution.cancelReason !== undefined) return finishInterrupted();
+      this.ledger.updateRun(run);
+      this.bus.emit({
+        type: "watchdog.alert",
+        taskId: params.task.id,
+        runId,
+        driverId: params.driver.profile.id,
+        timestamp: run.endedAt,
+        data: { action: "abort", reason: verdict.reason ?? "ERROR_RECOVERY", detail: verdict.detail },
+      });
+      emitRunFinished(verdict.detail);
+      return { kind: "aborted" as const, run, detail: verdict.detail };
+    };
+
+    const settleStall = async () => {
+      if (params.execution.cancelReason !== undefined) return finishInterrupted();
+      run.status = "FAILED_STALL";
+      run.endedAt = Date.now();
+      run.errorMessage = `Stalled for more than ${this.config.watchdog.stallTimeoutMs}ms`;
+      await this.capturePostRunCheckpoint(params.task, run);
+      if (params.execution.cancelReason !== undefined) return finishInterrupted();
+      this.ledger.updateRun(run);
+      this.bus.emit({
+        type: "watchdog.alert",
+        taskId: params.task.id,
+        runId,
+        driverId: params.driver.profile.id,
+        timestamp: run.endedAt,
+        data: { action: "failover", reason: "STALL_TIMEOUT", detail: run.errorMessage },
+      });
+      emitRunFinished(run.errorMessage);
+      await this.hooks.runOnWatchdogAlert({
+        taskId: params.task.id,
+        runId,
+        driverId: params.driver.profile.id,
+        reason: "STALL_TIMEOUT",
+        detail: run.errorMessage,
+      });
+      if (params.execution.cancelReason !== undefined) return finishInterrupted();
+      return {
+        kind: "failover" as const,
+        run,
+        reason: "STALL_TIMEOUT" as HandoffReason,
+        detail: run.errorMessage,
+        cooldownSec: 60,
+      };
+    };
 
     let lastMessage = "";
     let finalSummary = "";
@@ -1806,6 +1927,14 @@ export class KovraOrchestrator {
           this.ledger.updateRun(run);
         }
       }
+      watchdog.touch();
+      stallTimer = setInterval(() => {
+        if (watchdog.isStalled()) {
+          stalled = true;
+          controller.abort();
+          this.requestRunInterrupt(active);
+        }
+      }, stallCheckIntervalMs);
       const stream = params.driver.startRun({
         runId,
         taskId: params.task.id,
@@ -1834,6 +1963,7 @@ export class KovraOrchestrator {
           lastMessage = event.text;
           this.extractStructuredAnnotations(params.task.id, run, event.text);
         } else if (event.type === "completed") {
+          sawCompletedEvent = true;
           finalSummary = event.summary || lastMessage;
           this.extractStructuredAnnotations(params.task.id, run, finalSummary);
         } else if (event.type === "usage") {
@@ -1858,78 +1988,38 @@ export class KovraOrchestrator {
         const currentBudget = this.requireTask(params.task.id).budget;
         const verdict = watchdog.inspectEvent(event, currentBudget);
 
-        if (verdict.action === "failover") {
+        if (verdict.action === "failover" || verdict.action === "abort") {
+          // Record the verdict and abort/interrupt the active driver, then keep draining `stream`
+          // so we confirm the old worker actually exited before returning failover/abort.
+          pendingVerdict = verdict;
           controller.abort();
-          await params.driver.interrupt?.(runId);
-
-          run.status =
-            verdict.reason === "QUOTA_EXHAUSTED" || verdict.reason === "RATE_LIMITED"
-              ? "FAILED_QUOTA"
-              : verdict.reason === "LOOP_STUCK"
-                ? "FAILED_LOOP"
-                : "FAILED_ERROR";
-          run.endedAt = Date.now();
-          run.errorMessage = verdict.detail;
-          await this.capturePostRunCheckpoint(params.task, run);
-          if (params.execution.cancelReason !== undefined) return finishInterrupted();
-          this.ledger.updateRun(run);
-
-          this.bus.emit({
-            type: "watchdog.alert",
-            taskId: params.task.id,
-            runId,
-            driverId: params.driver.profile.id,
-            timestamp: run.endedAt,
-            data: { action: "failover", reason: verdict.reason, detail: verdict.detail },
-          });
-          await this.hooks.runOnWatchdogAlert({
-            taskId: params.task.id,
-            runId,
-            driverId: params.driver.profile.id,
-            reason: verdict.reason ?? "ERROR_RECOVERY",
-            detail: verdict.detail,
-          });
-
-          return {
-            kind: "failover",
-            run,
-            reason: verdict.reason ?? "ERROR_RECOVERY",
-            detail: verdict.detail,
-            cooldownSec: verdict.cooldownSec,
-          };
-        }
-
-        if (verdict.action === "abort") {
-          controller.abort();
-          await params.driver.interrupt?.(runId);
-          run.status = "FAILED_ERROR";
-          run.endedAt = Date.now();
-          run.errorMessage = verdict.detail;
-          await this.capturePostRunCheckpoint(params.task, run);
-          if (params.execution.cancelReason !== undefined) return finishInterrupted();
-          this.ledger.updateRun(run);
-          return { kind: "aborted", run, detail: verdict.detail };
+          this.requestRunInterrupt(active);
+          continue;
         }
       }
+      stopStallTimer();
 
       if (params.execution.cancelReason !== undefined) return finishInterrupted();
-      if (stalled) {
-        run.status = "FAILED_STALL";
+      if (pendingVerdict) return await settlePendingVerdict(pendingVerdict);
+      if (stalled) return await settleStall();
+      if (controller.signal.aborted) return finishInterrupted();
+
+      if (!sawCompletedEvent) {
+        run.status = "FAILED_ERROR";
         run.endedAt = Date.now();
-        run.errorMessage = `Stalled for more than ${this.config.watchdog.stallTimeoutMs}ms`;
+        run.errorMessage = "Driver stream ended prematurely without a completed event";
         await this.capturePostRunCheckpoint(params.task, run);
         if (params.execution.cancelReason !== undefined) return finishInterrupted();
         this.ledger.updateRun(run);
+        emitRunFinished(run.errorMessage);
         return {
           kind: "failover",
           run,
-          reason: "STALL_TIMEOUT",
+          reason: "ERROR_RECOVERY",
           detail: run.errorMessage,
-          cooldownSec: 60,
+          cooldownSec: 30,
         };
       }
-
-      if (controller.signal.aborted) return finishInterrupted();
 
       run.status = "COMPLETED";
       run.endedAt = Date.now();
@@ -1937,50 +2027,34 @@ export class KovraOrchestrator {
       await this.capturePostRunCheckpoint(params.task, run);
       if (params.execution.cancelReason !== undefined) return finishInterrupted();
       this.ledger.updateRun(run);
-
-      this.bus.emit({
-        type: "run.finished",
-        taskId: params.task.id,
-        runId,
-        driverId: params.driver.profile.id,
-        timestamp: run.endedAt,
-        data: { status: run.status, summary: run.summary, checkpointRef: run.checkpointRef },
-      });
+      emitRunFinished(run.summary);
 
       return { kind: "completed", run };
     } catch (err) {
+      stopStallTimer();
       const message = err instanceof Error ? err.message : String(err);
       run.endedAt = Date.now();
       if (params.execution.cancelReason !== undefined) return finishInterrupted();
-      if (stalled) {
-        run.status = "FAILED_STALL";
-        run.errorMessage = `Stalled for more than ${this.config.watchdog.stallTimeoutMs}ms`;
-        await this.capturePostRunCheckpoint(params.task, run);
-        if (params.execution.cancelReason !== undefined) return finishInterrupted();
-        this.ledger.updateRun(run);
-        return {
-          kind: "failover",
-          run,
-          reason: "STALL_TIMEOUT",
-          detail: run.errorMessage,
-          cooldownSec: 60,
-        };
-      }
+      if (pendingVerdict) return await settlePendingVerdict(pendingVerdict);
+      if (stalled) return await settleStall();
       if (controller.signal.aborted) return finishInterrupted();
-      run.status = "FAILED_ERROR";
+      const quotaError = isQuotaErrorMessage(message);
+      const retryAfterSec = quotaError ? parseRetryAfterSec(message) : undefined;
+      run.status = quotaError ? "FAILED_QUOTA" : "FAILED_ERROR";
       run.errorMessage = message;
       await this.capturePostRunCheckpoint(params.task, run);
       if (params.execution.cancelReason !== undefined) return finishInterrupted();
       this.ledger.updateRun(run);
+      emitRunFinished(message);
       return {
         kind: "failover",
         run,
-        reason: "ERROR_RECOVERY",
+        reason: quotaError ? (retryAfterSec ? "RATE_LIMITED" : "QUOTA_EXHAUSTED") : "ERROR_RECOVERY",
         detail: message,
-        cooldownSec: 30,
+        cooldownSec: quotaError ? (retryAfterSec ?? this.config.watchdog.defaultCooldownSec) : 30,
       };
     } finally {
-      clearInterval(stallTimer);
+      stopStallTimer();
       params.execution.controller.signal.removeEventListener("abort", onCancel);
       if (this.activeAbortControllers.get(params.task.id) === active) this.activeAbortControllers.delete(params.task.id);
     }

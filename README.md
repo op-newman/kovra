@@ -6,17 +6,19 @@
 
 ## 当前状态与文档
 
-更新：2026-12-01。当前文档对应代码基线 `fcf3e3e`；对话派单、引擎选择和 DAG 的本轮可靠性修复已进入 `main`，全量测试仍有一项已记录的 Apply-to-Local 符号链接失败。
+更新：2026-12-05。当前 `main` 已合入 **M1 内核可靠性与容灾自愈闭环**（Watchdog 7 项故障矩阵、Apply-to-Local 历史 409 修复、Windows 进程树验收、SQLite 跨进程租约与重启自愈），Windows 受控全仓回归已达 **160 pass / 0 fail / 5 POSIX skipped**；下一步进入 **M2（全链路 EnginePolicy、真实健康熔断与可信交付流水线）**。
 
-- [开发交接与下一步](docs/HANDOFF.md)：已修复内容、必须保留的行为、九项功能进度及待办。
-- [验证结果与复跑方法](docs/VALIDATION.md)：最新测试基线、真实模型运行失败样例和覆盖边界。
+- [开发交接与下一步](docs/HANDOFF.md)：最新进度、Code Review 结论、必须保留的行为及 M2.1 接力入口。
+- [内核功能演进计划](docs/KERNEL_ROADMAP.md)：M1 → M4 详细架构定位、模块拆分与验收标准。
+- [验证结果与复跑方法](docs/VALIDATION.md)：最新 Windows 基线、历史 Linux 基线、真实模型运行失败样例和覆盖边界。
 - [文档时效与历史报告](docs/DOCUMENTATION_STATUS.md)：哪些内容已经过期，哪些只是历史分支评估。
 - [Agent 工作入口](AGENTS.md)：其他开发 agent 接手时先读这里。
 
 ## 核心能力
 
 - **状态与引擎解耦（SQLite WAL Task Ledger）**：任务目标、决策日志、踩坑黑名单（Dead-Ends）、执行历史与交班记录全部持久化在 `.kovra/kovra.db`，不再锁死在单个 Agent 的私有会话里。
-- **配额容灾与执行接力（Watchdog + Handoff Compiler）**：识别限流、额度、循环和停滞，记录冷却并编译结构化交班单及工作区快照；在有可用候选、允许故障转移且旧执行已退出时，可在同一工作区接力。完整异常矩阵仍待专项验收。
+- **配额容灾与执行接力（Watchdog + Handoff Compiler）**：识别限流（含普通错误文本 429 与 `Retry-After`）、额度、循环、停滞与静默 EOF 假成功，记录冷却并编译结构化交班单及工作区快照；在确认旧执行退出后安全接力备用引擎（已完成 7 类受控故障矩阵回归，Linux 与真实多引擎长跑待补）。
+- **跨进程租约与重启自愈（SQLite Lease & Recovery）**：基于 `daemon_leases` 防止同仓库双 Daemon 冲突调度；本机死进程接管自动收口孤立任务，心跳丢租通过 `GET /health` 暴露，并支持 `POST /tasks/:id/resume` 断点续跑。
 - **协同与交叉评审（Cross-Model Review）**：支持实现、验证、评审和返修流程；默认自动选择不同执行引擎做交叉评审，显式指定 reviewer 时以指定参数为准。
 - **按依赖并行开发（Task DAG）**：下游等待依赖成果完成集成后启动，子任务独立工作区、父分支串行集成；父级验收约束传入实际 Worker 提示。配置父级验证命令后，DAG 会执行最终验证，修复后必须复验。
 - **执行互斥与取消确认**：同任务及同真实工作目录受生命周期占用保护；`STOPPING` 表示正在停止，确认执行退出后才进入 `CANCELLED`，取消后的迟到结果不能重新完成任务。

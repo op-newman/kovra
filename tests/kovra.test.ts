@@ -139,7 +139,7 @@ test("automatic quota failover handoff (codex -> dsh) preserves git worktree, de
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -232,7 +232,7 @@ test("heterogeneous cross-model review loop (claude-code <-> codex) converges cl
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -297,7 +297,7 @@ test("watchdog detects stuck tool-failure loops and fails over to a healthy back
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -373,7 +373,7 @@ test("KovraDaemonServer exposes HTTP control plane for drivers, tasks, memory, a
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -497,7 +497,7 @@ test("SuperAgentRouter dynamically composes dispatch -> consult -> verify (with 
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -573,7 +573,7 @@ test("escalate pauses task in WAITING_APPROVAL and resumes cleanly once human an
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -711,7 +711,7 @@ test("KovraSuperBrain asynchronously dispatches workers, wakes up on completion,
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -774,7 +774,7 @@ test("cancelTask stops an active running worker cleanly and verify() does not cl
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -819,7 +819,7 @@ test("reconcileStaleRuns recovers orphaned RUNNING tasks automatically on daemon
       runtime2.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -886,7 +886,7 @@ test("captureSnapshot includes synthetic diff for untracked files, HTTP returns 
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -950,7 +950,7 @@ test("consult() handles quota_error by placing limited peer in cooldown and fail
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -993,7 +993,7 @@ test("KovraSuperBrain persists visible error message when background wakeup turn
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -1076,7 +1076,7 @@ test("manual auto-handoff falls back to healthy original driver when backup hits
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -1147,7 +1147,7 @@ test("mergeWorktree enforces dirty-main safety guard, merges verified worktree t
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -1278,6 +1278,6 @@ test("SuperAgentEventEngine filters GitHub webhooks with HMAC, runs L0 command_w
     }
   } finally {
     await new Promise<void>((resolve) => hookServer.close(() => resolve()));
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

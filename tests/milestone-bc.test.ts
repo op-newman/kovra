@@ -279,7 +279,7 @@ rl.on("line", (line) => {
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -390,7 +390,7 @@ test("Lifecycle Extension Hooks support beforeDispatch rewrite/block, afterRun a
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -490,7 +490,7 @@ test("KovraMcpServer exposes tools and resources over JSON-RPC stdio and drives 
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
 
@@ -622,6 +622,6 @@ test("Super Brain executes parallel read-only tool calls concurrently and suppor
       runtime.close();
     }
   } finally {
-    rmSync(repoDir, { recursive: true, force: true });
+    rmSync(repoDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

@@ -229,3 +229,44 @@ require('node:readline').createInterface({input:process.stdin}).on('line', line 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Windows verification cancellation kills descendant process trees cleanly before returning", { skip: process.platform !== "win32", timeout: 15000 }, async () => {
+  const dir = mkdtempSync(join(tmpdir(), "kovra-cancel-win-tree-"));
+  let descendantPid = 0;
+  try {
+    const descendant = join(dir, "descendant.mjs");
+    const script = join(dir, "parent.mjs");
+    writeFileSync(
+      descendant,
+      `import { writeFileSync } from 'node:fs';
+writeFileSync('descendant-ready', String(process.pid));
+setTimeout(() => writeFileSync('late-write', 'should not happen'), 1500);
+setInterval(() => {}, 1000);`,
+    );
+    writeFileSync(
+      script,
+      `import { spawn } from 'node:child_process';
+spawn(process.execPath, [${JSON.stringify(descendant)}], { stdio: 'ignore' });
+setInterval(() => {}, 1000);`,
+    );
+    const controller = new AbortController();
+    const completion = new GitWorktreeManager().runVerification(dir, commandFor(script), 10000, undefined, controller.signal);
+    await until(() => existsSync(join(dir, "descendant-ready")), "Windows descendant never started");
+    descendantPid = Number(readFileSync(join(dir, "descendant-ready"), "utf8"));
+    controller.abort();
+    const result = await completion;
+    assert.equal(result.ok, false);
+    assert.equal(result.exitCode, 130);
+    await delay(1800);
+    assert.equal(existsSync(join(dir, "late-write")), false, "Cancelled Windows descendant must not keep running");
+  } finally {
+    if (descendantPid) {
+      try {
+        process.kill(descendantPid);
+      } catch {
+        // Already exited.
+      }
+    }
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
